@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift tests
+        run: swift test --package-path swift/kinako-event-append
+      - name: Build release appender
+        run: swift build -c release --package-path swift/kinako-event-append
+      - name: Run Python 3.9 stdlib tests
+        run: PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -v
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: Run Python unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v

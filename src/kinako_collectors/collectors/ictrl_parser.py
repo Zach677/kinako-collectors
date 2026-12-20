@@ -1,0 +1,616 @@
+"""Parsers for structured and raw-text iCTRL WeChat/Alipay bill and balance payloads."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from kinako_collectors.collectors.bank_sms import resolve_yearless_timestamp
+from kinako_collectors.protocol import (
+    CapturedEvent,
+    clean,
+    clean_preserving_quotes,
+    parse_amount,
+    parse_direction,
+    parse_status,
+    parse_timestamp,
+    validate_collector_name,
+)
+
+EMPTY_BILL_MARKERS: Tuple[str, ...] = (
+    "暂无账单",
+    "暂无交易记录",
+    "暂无记录",
+    "no transactions",
+    "no records",
+)
+
+_STRUCTURED_TXN_KEYS = ("transactions", "rows")
+_STRUCTURED_WALLET_KEYS = ("wallets", "snapshots")
+
+_FULL_ISO_TS_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_FULL_CJK_TS_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_YEARLESS_CJK_TS_RE = re.compile(r"(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_YEARLESS_MD_TS_RE = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_RELATIVE_DAY_TS_RE = re.compile(r"(今天|昨天)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_FULL_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
+
+_ANY_TS_PATTERNS: Tuple[re.Pattern, ...] = (
+    _FULL_ISO_TS_RE,
+    _FULL_CJK_TS_RE,
+    _YEARLESS_CJK_TS_RE,
+    _YEARLESS_MD_TS_RE,
+    _RELATIVE_DAY_TS_RE,
+    _FULL_DATE_ONLY_RE,
+)
+
+_SIGNED_AMOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<sign>[+-])\s*(?P<curr>¥|￥|\$|€|£)?\s*"
+    r"(?P<num>[0-9,]+(?:\.[0-9]+)?)\s*(?P<curr_after>元|CNY|USD|EUR|GBP|HKD|SGD)?(?![0-9.])"
+)
+_STANDALONE_AMOUNT_WITH_CURR_RE = re.compile(
+    r"^(?:(?P<sign>[+-])?\s*(?P<curr>¥|￥|\$|€|£|CNY|USD|EUR|GBP|HKD|SGD)\s*"
+    r"(?P<num>[+-]?[0-9,]+(?:\.[0-9]+)?)\s*(?:元)?|"
+    r"(?P<num2>[+-]?[0-9,]+(?:\.[0-9]+)?)\s*(?P<curr2>元|CNY|USD|EUR|GBP|HKD|SGD))$"
+)
+_STANDALONE_PLAIN_AMOUNT_RE = re.compile(r"^(?P<num>[+-]?[0-9,]+(?:\.[0-9]+)?)$")
+
+_BALANCE_LABELS: Tuple[Tuple[str, Optional[str]], ...] = (
+    ("零钱通", "wechat-lingqiantong"),
+    ("零钱", "wechat-wallet"),
+    ("余额宝", "alipay-yuebao"),
+    ("花呗", "alipay-huabei"),
+    ("余额", None),
+    ("available balance", None),
+    ("balance", None),
+)
+_SINGLE_LINE_BALANCE_RE = re.compile(
+    r"^(?P<label>零钱通|零钱|余额宝|花呗|余额|Available\s+Balance|Balance)"
+    r"\s*[:：]?\s*(?P<sign>[+-])?\s*(?P<curr>¥|￥|\$|€|£|CNY|USD|EUR|GBP|HKD|SGD)?\s*"
+    r"(?P<num>[+-]?[0-9,]+(?:\.[0-9]+)?)\s*(?P<curr_after>元|CNY|USD|EUR|GBP|HKD|SGD)?$",
+    re.IGNORECASE,
+)
+_TRADE_NO_RE = re.compile(
+    r"(?:交易单号|订单号|交易号|流水号|trade_no|order_no)\s*[:：=]?\s*([A-Za-z0-9_-]{3,})",
+    re.IGNORECASE,
+)
+_MONTH_HEADER_RE = re.compile(r"^\d{4}年\d{1,2}月$")
+
+_KNOWN_STATUS_EXACT: Set[str] = {
+    "支付成功", "交易成功", "交易完成", "充值完成", "已完成", "已转账", "对方已收钱",
+    "已存入零钱", "已收钱", "已到账", "已全额退款", "已退款", "退款成功", "退款完成",
+    "退款已完成", "部分退款", "交易关闭", "已关闭", "支付失败", "交易失败", "未支付",
+    "success", "closed", "failed", "refunded",
+}
+_PAYMENT_METHOD_EXACT: Set[str] = {
+    "零钱", "零钱通", "余额", "余额宝", "花呗", "亲属卡", "微信零钱", "支付宝余额",
+}
+_PAYMENT_METHOD_CUES: Tuple[str, ...] = ("银行", "储蓄卡", "信用卡", "借记卡", "Card")
+_CHROME_NOISE_EXACT: Set[str] = {
+    "账单", "全部账单", "筛选", "统计", "搜索", "本月", "收支分析", "常见问题",
+    "全部交易类型", "月账单", "账单明细", "交易记录", "钱包", "服务", "我的", "我",
+}
+_CURRENCY_SYMBOL_MAP: Dict[str, str] = {
+    "¥": "CNY", "￥": "CNY", "元": "CNY", "$": "USD", "€": "EUR", "£": "GBP",
+}
+
+
+class CollectorBlockedError(RuntimeError):
+    """Hard-stop error raised when a CAPTCHA, rate limit, or unsafe/unrecognized screen blocks automation."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"blocked_by={reason}: {message}")
+        self.reason = reason
+        self.message = message
+
+
+def _infer_currency(symbol_or_code: Optional[str], default: str = "CNY") -> str:
+    if not symbol_or_code:
+        return default
+    cleaned = symbol_or_code.strip()
+    if cleaned in _CURRENCY_SYMBOL_MAP:
+        return _CURRENCY_SYMBOL_MAP[cleaned]
+    upper = cleaned.upper()
+    return upper if upper.isalpha() and 3 <= len(upper) <= 5 else default
+
+
+def _make_snapshot(
+    channel: str, timestamp: str, balance: str, currency: str, source_file: str
+) -> CapturedEvent:
+    return CapturedEvent(
+        channel=channel, kind="snapshot", time=timestamp, amount=balance, currency=currency,
+        direction="neutral", status="success", source_file=source_file,
+        balance_after=balance, complete_day=False,
+    )
+
+
+def _normalize_bill_time(raw_time: str, reference_dt: datetime) -> str:
+    cleaned = clean(raw_time)
+    for pat in (_FULL_ISO_TS_RE, _FULL_CJK_TS_RE):
+        match = pat.fullmatch(cleaned)
+        if match:
+            return datetime(
+                int(match.group(1)), int(match.group(2)), int(match.group(3)),
+                int(match.group(4)), int(match.group(5)), int(match.group(6) or 0),
+            ).strftime("%Y-%m-%dT%H:%M:%S")
+
+    date_only = _FULL_DATE_ONLY_RE.fullmatch(cleaned)
+    if date_only:
+        return datetime(
+            int(date_only.group(1)), int(date_only.group(2)), int(date_only.group(3))
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+
+    rel = _RELATIVE_DAY_TS_RE.fullmatch(cleaned)
+    if rel:
+        base_day = reference_dt if rel.group(1) == "今天" else (reference_dt - timedelta(days=1))
+        return datetime(
+            base_day.year, base_day.month, base_day.day,
+            int(rel.group(2)), int(rel.group(3)), int(rel.group(4) or 0),
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+
+    for pat in (_YEARLESS_CJK_TS_RE, _YEARLESS_MD_TS_RE):
+        match = pat.fullmatch(cleaned)
+        if match:
+            resolved = resolve_yearless_timestamp(
+                int(match.group(1)), int(match.group(2)), int(match.group(3)),
+                int(match.group(4)), int(match.group(5) or 0), reference_dt=reference_dt,
+            )
+            if resolved:
+                return resolved
+
+    return parse_timestamp(cleaned)
+
+
+def _find_timestamp_span(text: str) -> Optional[Tuple[int, int, str]]:
+    for pat in _ANY_TS_PATTERNS:
+        match = pat.search(text)
+        if match:
+            return match.start(), match.end(), match.group(0)
+    return None
+
+
+def _is_full_timestamp_line(line: str) -> bool:
+    span = _find_timestamp_span(line)
+    return span is not None and span[0] == 0 and span[1] == len(line)
+
+
+def _parse_signed_bill_amount(raw_amount: str, raw_direction: str) -> Tuple[str, str]:
+    stripped = clean(raw_amount)
+    for token in (",", "¥", "￥", "$", "€", "£"):
+        stripped = stripped.replace(token, "")
+    stripped = stripped.strip()
+
+    inferred = ""
+    if stripped.startswith("-"):
+        inferred, stripped = "out", stripped[1:].strip()
+    elif stripped.startswith("+"):
+        inferred, stripped = "in", stripped[1:].strip()
+
+    amount = parse_amount(stripped, allow_negative=False)
+    explicit = parse_direction(raw_direction) if clean(raw_direction) else ""
+    direction = explicit if explicit and explicit != "neutral" else (inferred or "out")
+    return amount, direction
+
+
+def _wallet_channel_for_label(label: str, default_wallet_channel: str) -> Optional[str]:
+    lowered = label.strip().lower()
+    for token, mapped_channel in _BALANCE_LABELS:
+        if lowered == token:
+            return mapped_channel or default_wallet_channel
+    return None
+
+
+def _is_empty_bill_marker(line: str) -> bool:
+    lowered = line.strip().lower()
+    return any(marker in lowered for marker in EMPTY_BILL_MARKERS)
+
+
+def _is_noise_line(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        not stripped
+        or stripped in _CHROME_NOISE_EXACT
+        or bool(_MONTH_HEADER_RE.match(stripped))
+        or ("支出" in stripped and "收入" in stripped)
+        or _is_empty_bill_marker(stripped)
+    )
+
+
+def _is_payment_method_line(line: str) -> bool:
+    stripped = line.strip()
+    return stripped in _PAYMENT_METHOD_EXACT or any(cue in stripped for cue in _PAYMENT_METHOD_CUES)
+
+
+def _is_status_line(line: str) -> bool:
+    stripped = line.strip()
+    return stripped in _KNOWN_STATUS_EXACT or stripped.lower() in _KNOWN_STATUS_EXACT
+
+
+def _extract_text_lines(payload: Dict[str, Any], *, include_elements: bool = False) -> List[str]:
+    chunks: List[str] = []
+
+    def _collect(mapping: Dict[str, Any]) -> None:
+        raw_text = mapping.get("text")
+        if isinstance(raw_text, str) and raw_text.strip():
+            chunks.append(raw_text)
+        raw_lines = mapping.get("lines")
+        if isinstance(raw_lines, list):
+            chunks.extend(item for item in raw_lines if isinstance(item, str) and item.strip())
+        if include_elements and isinstance(mapping.get("elements"), list):
+            for elem in mapping["elements"]:
+                if isinstance(elem, dict):
+                    val = elem.get("label") or elem.get("title") or elem.get("text")
+                    if isinstance(val, str) and val.strip():
+                        chunks.append(val)
+
+    _collect(payload)
+    pages = payload.get("pages")
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, str) and page.strip():
+                chunks.append(page)
+            elif isinstance(page, dict):
+                _collect(page)
+
+    return [t for chunk in chunks for t in (raw.strip() for raw in chunk.splitlines()) if t]
+
+
+def _parse_single_line_txn(
+    line: str, default_channel: str, source_file: str, reference_dt: datetime
+) -> Optional[CapturedEvent]:
+    ts_span = _find_timestamp_span(line)
+    if ts_span is None:
+        return None
+    ts_start, ts_end, raw_ts = ts_span
+    without_ts = f"{line[:ts_start]} {line[ts_end:]}".strip()
+
+    amt_match = _SIGNED_AMOUNT_RE.search(without_ts)
+    if amt_match is None:
+        return None
+
+    direction = "out" if amt_match.group("sign") == "-" else "in"
+    currency = _infer_currency(amt_match.group("curr") or amt_match.group("curr_after"))
+    try:
+        timestamp = _normalize_bill_time(raw_ts, reference_dt)
+        amount = parse_amount(amt_match.group("num"), allow_negative=False)
+    except ValueError:
+        return None
+
+    remainder = f"{without_ts[:amt_match.start()]} {without_ts[amt_match.end():]}".strip()
+    trade_no = ""
+    trade_match = _TRADE_NO_RE.search(remainder)
+    if trade_match:
+        trade_no = clean(trade_match.group(1))
+        remainder = f"{remainder[:trade_match.start()]} {remainder[trade_match.end():]}".strip()
+
+    raw_tokens = [tok.strip() for tok in re.split(r"[|｜]+", remainder) if tok.strip()]
+    if len(raw_tokens) == 1:
+        raw_tokens = [tok.strip() for tok in remainder.split() if tok.strip()]
+
+    status = "success"
+    payment_method = ""
+    merchant_parts: List[str] = []
+    for token in raw_tokens:
+        if _is_status_line(token):
+            status = parse_status(token)
+        elif not payment_method and _is_payment_method_line(token):
+            payment_method = clean_preserving_quotes(token)
+        elif not _is_noise_line(token):
+            merchant_parts.append(token)
+
+    return CapturedEvent(
+        channel=default_channel, kind="txn", time=timestamp, amount=amount, currency=currency,
+        direction=direction, merchant=clean_preserving_quotes(" ".join(merchant_parts)),
+        payment_method=payment_method, status=status, trade_no=trade_no, source_file=source_file,
+    )
+
+
+def _try_parse_signed_balance(lead_sign: str, raw_num: str) -> Optional[str]:
+    if lead_sign and raw_num.startswith(("+", "-")):
+        return None
+    try:
+        return parse_amount(f"{lead_sign}{raw_num}", allow_negative=True)
+    except ValueError:
+        return None
+
+
+def _parse_balance_lines(
+    lines: Sequence[str], default_wallet_channel: str, source_file: str, reference_dt: datetime
+) -> Tuple[List[CapturedEvent], Set[int]]:
+    snapshots: List[CapturedEvent] = []
+    consumed: Set[int] = set()
+    ts_str = reference_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+        single = _SINGLE_LINE_BALANCE_RE.match(line)
+        if single:
+            wallet_channel = _wallet_channel_for_label(single.group("label"), default_wallet_channel)
+            balance = _try_parse_signed_balance(single.group("sign") or "", single.group("num"))
+            if wallet_channel and balance is not None:
+                currency = _infer_currency(single.group("curr") or single.group("curr_after"))
+                snapshots.append(_make_snapshot(wallet_channel, ts_str, balance, currency, source_file))
+                consumed.add(index)
+                index += 1
+                continue
+
+        wallet_channel = _wallet_channel_for_label(line, default_wallet_channel)
+        if wallet_channel and index + 1 < len(lines):
+            next_line = lines[index + 1]
+            with_curr = _STANDALONE_AMOUNT_WITH_CURR_RE.match(next_line)
+            plain = _STANDALONE_PLAIN_AMOUNT_RE.match(next_line)
+            prev_is_ts = index > 0 and _is_full_timestamp_line(lines[index - 1])
+            next2_is_ts = index + 2 < len(lines) and _is_full_timestamp_line(lines[index + 2])
+
+            parsed_pair: Optional[Tuple[str, str]] = None
+            if not prev_is_ts and not next2_is_ts:
+                if with_curr:
+                    sign = with_curr.group("sign") or ""
+                    raw_num = with_curr.group("num") or with_curr.group("num2")
+                    allow_signed = wallet_channel == "alipay-huabei" and sign == "-"
+                    if not sign or allow_signed:
+                        bal = _try_parse_signed_balance(sign, raw_num)
+                        if bal is not None:
+                            curr_tok = with_curr.group("curr") or with_curr.group("curr2")
+                            parsed_pair = (bal, _infer_currency(curr_tok))
+                elif plain:
+                    bal = _try_parse_signed_balance("", plain.group("num"))
+                    if bal is not None:
+                        parsed_pair = (bal, "CNY")
+
+            if parsed_pair is not None:
+                snapshots.append(
+                    _make_snapshot(wallet_channel, ts_str, parsed_pair[0], parsed_pair[1], source_file)
+                )
+                consumed.update((index, index + 1))
+                index += 2
+                continue
+        index += 1
+
+    return snapshots, consumed
+
+
+def _parse_multiline_txns(
+    lines: Sequence[str], consumed: Set[int], default_channel: str, source_file: str, reference_dt: datetime
+) -> List[CapturedEvent]:
+    events: List[CapturedEvent] = []
+    block: Dict[str, str] = {}
+
+    def _flush() -> None:
+        nonlocal block
+        if block.get("time") and block.get("amount"):
+            events.append(
+                CapturedEvent(
+                    channel=default_channel, kind="txn", time=block["time"], amount=block["amount"],
+                    currency=block.get("currency", "CNY"), direction=block.get("direction", "out"),
+                    merchant=block.get("merchant", ""), payment_method=block.get("payment_method", ""),
+                    status=block.get("status", "success"), trade_no=block.get("trade_no", ""),
+                    source_file=source_file,
+                )
+            )
+        block = {}
+
+    for index, line in enumerate(lines):
+        if index in consumed or _is_noise_line(line):
+            _flush()
+            continue
+
+        if _is_full_timestamp_line(line):
+            if block.get("time"):
+                _flush()
+            try:
+                block["time"] = _normalize_bill_time(line, reference_dt)
+            except ValueError:
+                pass
+            continue
+
+        amt_match = _SIGNED_AMOUNT_RE.fullmatch(line)
+        if amt_match:
+            if block.get("amount"):
+                _flush()
+            try:
+                block["amount"] = parse_amount(amt_match.group("num"), allow_negative=False)
+                block["direction"] = "out" if amt_match.group("sign") == "-" else "in"
+                block["currency"] = _infer_currency(amt_match.group("curr") or amt_match.group("curr_after"))
+            except ValueError:
+                pass
+            continue
+
+        trade_match = _TRADE_NO_RE.fullmatch(line)
+        if trade_match:
+            block["trade_no"] = clean(trade_match.group(1))
+        elif _is_status_line(line):
+            block["status"] = parse_status(line)
+        elif _is_payment_method_line(line):
+            block["payment_method"] = clean_preserving_quotes(line)
+        else:
+            if block.get("time") and block.get("amount"):
+                _flush()
+            block["merchant"] = clean_preserving_quotes(line)
+
+    _flush()
+    return events
+
+
+def _parse_structured_section(
+    section: Dict[str, Any], default_channel: str, default_wallet_channel: str, source_file: str, reference_dt: datetime
+) -> Tuple[List[CapturedEvent], bool]:
+    events: List[CapturedEvent] = []
+    recognized = False
+
+    for key in _STRUCTURED_TXN_KEYS:
+        rows = section.get(key)
+        if not isinstance(rows, list):
+            continue
+        recognized = True
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            amount, direction = _parse_signed_bill_amount(str(row.get("amount", "")), str(row.get("direction", "")))
+            timestamp = _normalize_bill_time(str(row.get("time", "")), reference_dt)
+            channel = clean(str(row.get("channel") or default_channel)) or default_channel
+            currency = clean(str(row.get("currency") or "CNY")).upper() or "CNY"
+            balance_raw = row.get("balance_after")
+            balance_after = (
+                parse_amount(str(balance_raw), allow_negative=True)
+                if balance_raw is not None and clean(str(balance_raw))
+                else None
+            )
+            events.append(
+                CapturedEvent(
+                    channel=channel, kind="txn", time=timestamp, amount=amount, currency=currency,
+                    direction=direction, merchant=clean_preserving_quotes(str(row.get("merchant") or "")),
+                    narration=clean_preserving_quotes(str(row.get("narration") or row.get("item") or "")),
+                    payment_method=clean_preserving_quotes(str(row.get("payment_method") or "")),
+                    status=parse_status(str(row.get("status") or "success")),
+                    trade_no=clean(str(row.get("trade_no") or "")),
+                    source_file=source_file, balance_after=balance_after,
+                )
+            )
+
+    for key in _STRUCTURED_WALLET_KEYS:
+        cards = section.get(key)
+        if not isinstance(cards, list):
+            continue
+        recognized = True
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            raw_balance = card.get("balance_after")
+            if raw_balance is None:
+                raw_balance = card.get("balance")
+            if raw_balance is None:
+                raw_balance = card.get("amount")
+            if raw_balance is None:
+                continue
+            balance = parse_amount(str(raw_balance), allow_negative=True)
+            raw_time = str(card.get("time") or reference_dt.strftime("%Y-%m-%dT%H:%M:%S"))
+            timestamp = _normalize_bill_time(raw_time, reference_dt)
+            channel = clean(str(card.get("channel") or default_wallet_channel)) or default_wallet_channel
+            currency = clean(str(card.get("currency") or "CNY")).upper() or "CNY"
+            events.append(_make_snapshot(channel, timestamp, balance, currency, source_file))
+
+    return events, recognized
+
+
+def _dedupe_events(events: Sequence[CapturedEvent]) -> List[CapturedEvent]:
+    seen: Set[str] = set()
+    unique: List[CapturedEvent] = []
+    for event in events:
+        if event.id not in seen:
+            seen.add(event.id)
+            unique.append(event)
+    return unique
+
+
+def extract_wallet_snapshots_from_state(
+    state: Dict[str, Any],
+    *,
+    default_wallet_channel: str,
+    collector_name: str = "mac-ictrl",
+    reference_dt: Optional[datetime] = None,
+) -> List[CapturedEvent]:
+    """Opportunistically extracts wallet balance snapshots from a settled navigation screen."""
+    if not isinstance(state, dict):
+        return []
+    ref = reference_dt or datetime.now()
+    source_file = f"events/{validate_collector_name(collector_name)}.jsonl"
+
+    structured, _ = _parse_structured_section(
+        state, default_wallet_channel, default_wallet_channel, source_file, ref
+    )
+    events = [ev for ev in structured if ev.kind == "snapshot"]
+    lines = _extract_text_lines(state, include_elements=True)
+    if lines:
+        snapshots, _ = _parse_balance_lines(lines, default_wallet_channel, source_file, ref)
+        events.extend(snapshots)
+    return _dedupe_events(events)
+
+
+def _parse_app_collection(
+    payload: Dict[str, Any],
+    *,
+    default_channel: str,
+    default_wallet_channel: str,
+    collector_name: str,
+    reference_dt: Optional[datetime] = None,
+) -> List[CapturedEvent]:
+    if not isinstance(payload, dict):
+        raise CollectorBlockedError("unrecognized_screen", "Collect payload must be a JSON object.")
+
+    ref = reference_dt or datetime.now()
+    source_file = f"events/{validate_collector_name(collector_name)}.jsonl"
+
+    events, recognized = _parse_structured_section(
+        payload, default_channel, default_wallet_channel, source_file, ref
+    )
+    pages = payload.get("pages")
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, dict):
+                page_events, page_recognized = _parse_structured_section(
+                    page, default_channel, default_wallet_channel, source_file, ref
+                )
+                events.extend(page_events)
+                recognized = recognized or page_recognized
+
+    lines = _extract_text_lines(payload)
+    if lines:
+        has_empty_marker = any(_is_empty_bill_marker(line) for line in lines)
+        balance_events, consumed = _parse_balance_lines(lines, default_wallet_channel, source_file, ref)
+        single_line_txns: List[CapturedEvent] = []
+        for idx, line in enumerate(lines):
+            if idx in consumed:
+                continue
+            parsed_txn = _parse_single_line_txn(line, default_channel, source_file, ref)
+            if parsed_txn is not None:
+                single_line_txns.append(parsed_txn)
+                consumed.add(idx)
+
+        multiline_txns = _parse_multiline_txns(lines, consumed, default_channel, source_file, ref)
+        text_events = [*single_line_txns, *multiline_txns, *balance_events]
+        if text_events or has_empty_marker:
+            recognized = True
+            events.extend(text_events)
+
+    if not recognized:
+        raise CollectorBlockedError(
+            "unrecognized_screen",
+            "Collect payload did not contain recognized bill entries, balances, or empty-bill state.",
+        )
+
+    return _dedupe_events(events)
+
+
+def parse_wechat_collection(
+    payload: Dict[str, Any],
+    *,
+    collector_name: str = "mac-ictrl",
+    reference_dt: Optional[datetime] = None,
+) -> List[CapturedEvent]:
+    """Parses WeChat bill rows, raw bill text, and wallet balances into Event Protocol v1 events."""
+    return _parse_app_collection(
+        payload,
+        default_channel="wechat",
+        default_wallet_channel="wechat-wallet",
+        collector_name=collector_name,
+        reference_dt=reference_dt,
+    )
+
+
+def parse_alipay_collection(
+    payload: Dict[str, Any],
+    *,
+    collector_name: str = "mac-ictrl",
+    reference_dt: Optional[datetime] = None,
+) -> List[CapturedEvent]:
+    """Parses Alipay bill rows, raw bill text, and wallet balances into Event Protocol v1 events."""
+    return _parse_app_collection(
+        payload,
+        default_channel="alipay",
+        default_wallet_channel="alipay-balance",
+        collector_name=collector_name,
+        reference_dt=reference_dt,
+    )
