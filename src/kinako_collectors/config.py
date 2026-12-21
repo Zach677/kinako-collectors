@@ -37,6 +37,7 @@ class DeliveryConfig:
     remote_url: str = ""
     branch: str = "main"
     cache_dir: str = ""
+    status_dir: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"mode": self.mode}
@@ -50,6 +51,8 @@ class DeliveryConfig:
             payload["branch"] = self.branch
             if self.cache_dir:
                 payload["cache_dir"] = self.cache_dir
+        if self.status_dir:
+            payload["status_dir"] = self.status_dir
         return payload
 
 
@@ -123,6 +126,7 @@ def validate_config_dict(raw: Any) -> CollectorConfig:
     branch = str(raw_delivery.get("branch") or "main").strip()
     cache_dir = str(raw_delivery.get("cache_dir") or "").strip()
     appender_binary = str(raw_delivery.get("appender_binary") or "").strip()
+    status_dir = str(raw_delivery.get("status_dir") or "").strip()
 
     raw_timeout = raw_delivery.get("timeout_seconds", 10.0)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or raw_timeout <= 0:
@@ -144,6 +148,7 @@ def validate_config_dict(raw: Any) -> CollectorConfig:
         remote_url=remote_url,
         branch=branch,
         cache_dir=cache_dir,
+        status_dir=status_dir,
     )
 
     raw_collectors = raw.get("collectors")

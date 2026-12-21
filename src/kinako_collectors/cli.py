@@ -1,31 +1,35 @@
-"""Command-line interface (`kinako-collect`) for setup, run, append, doctor, and schedule."""
+"""Command-line interface (`kinako-collect`) for setup, init, run, append, doctor, schedule, and service."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from kinako_collectors.cli_parser import build_parser
 from kinako_collectors.collectors.bank_sms import BankSMSCollector, BankSMSRule
 from kinako_collectors.collectors.csv_bridge import CSVBridgeCollector, CSVMapping
 from kinako_collectors.collectors.enable_banking import EnableBankingCollector
-from kinako_collectors.collectors.ictrl_phone import ICtrlPhoneCollector, SubprocessICtrlClient
+from kinako_collectors.collectors.ictrl_parser import CollectorBlockedError
+from kinako_collectors.collectors.ictrl_phone import (
+    DeviceLockedError,
+    ICtrlPhoneCollector,
+    SubprocessICtrlClient,
+)
 from kinako_collectors.collectors.simplefin import SimpleFINCollector
 from kinako_collectors.config import (
-    CONFIG_VERSION,
     CollectorConfig,
     CollectorEntry,
     ConfigError,
     DeliveryConfig,
     default_config_path,
-    default_icloud_documents_dir,
     load_config,
-    save_config,
 )
 from kinako_collectors.delivery.appender import (
     AppenderError,
@@ -38,14 +42,26 @@ from kinako_collectors.delivery.git_pusher import (
     push_collector_events,
     sanitize_remote_url,
 )
+from kinako_collectors.delivery.status import (
+    notify_macos_blocked,
+    record_collector_status,
+    sanitize_status_message,
+)
 from kinako_collectors.protocol import (
     CapturedEvent,
     EventProtocolError,
     decode_jsonl,
-    validate_collector_name,
 )
+from kinako_collectors.service import (
+    format_service_status_json,
+    format_service_status_text,
+    install_service,
+    read_service_logs,
+    service_status,
+    uninstall_service,
+)
+from kinako_collectors.setup_wizard import run_init_wizard, run_setup_wizard
 from kinako_collectors.templates.presets import (
-    get_sms_rule_preset,
     render_cron_lines,
     render_launchd_plist,
 )
@@ -54,149 +70,39 @@ InputFn = Callable[[str], str]
 OutputFn = Callable[[str], None]
 
 
-def _default_collector_options(collector_type: str, collector_name: str) -> Dict[str, Any]:
-    if collector_type == "bank_sms":
-        return {
-            "chat_db_path": "~/Library/Messages/chat.db",
-            "watermark_path": f"~/.local/state/kinako-collectors/{collector_name}.watermark.json",
-            "rules": [get_sms_rule_preset("cn_card_generic")],
-        }
-    if collector_type == "ictrl_phone":
-        return {
-            "command": ["ictrl"],
-            "apps": ["wechat", "alipay"],
-            "pages": 3,
-        }
-    if collector_type == "simplefin":
-        return {
-            "access_url_env": "SIMPLEFIN_ACCESS_URL",
-            "channel_prefix": "simplefin-",
-            "skip_pending": True,
-        }
-    if collector_type == "enable_banking":
-        return {
-            "channel": "bank-eu",
-            "payload_path": "./enable-banking-export.json",
-            "include_pending": False,
-        }
-    if collector_type == "csv_bridge":
-        return {
-            "csv_path": "./statement.csv",
-            "mapping": {"preset": "wise"},
-        }
-    return {}
+def _handle_init(args: argparse.Namespace, *, input_fn: InputFn, output_fn: OutputFn) -> int:
+    return run_init_wizard(args, input_fn=input_fn, output_fn=output_fn)
 
 
-def _prompt_with_default(
-    prompt: str,
-    default: str,
-    input_fn: InputFn,
-) -> str:
-    suffix = f" [{default}]" if default else ""
-    answer = input_fn(f"{prompt}{suffix}: ").strip()
-    return answer if answer else default
-
-
-def _handle_init(
-    args: argparse.Namespace,
-    *,
-    input_fn: InputFn,
-    output_fn: OutputFn,
-) -> int:
-    config_path = Path(args.config).expanduser() if args.config else default_config_path()
-    icloud_docs = default_icloud_documents_dir()
-    detected_icloud_events = icloud_docs / "events"
-    icloud_exists = icloud_docs.is_dir()
-
-    if args.non_interactive:
-        mode = args.mode or ("icloud" if icloud_exists else "folder")
-        events_dir = args.events_dir or (
-            str(detected_icloud_events) if mode == "icloud" else str(Path.cwd() / "events")
-        )
-        remote_url = args.remote_url or ""
-        branch = args.branch or "main"
-        collector_type = args.collector_type or "csv_bridge"
-        collector_name = args.collector_name or f"local-{collector_type.replace('_', '-')}"
-    else:
-        output_fn("Kinako Collectors Guided Setup")
-        if icloud_exists:
-            output_fn(f"Detected Kinako iCloud Drive container: {icloud_docs}")
-        default_mode = args.mode or ("icloud" if icloud_exists else "folder")
-        mode = _prompt_with_default(
-            "Delivery mode (icloud/folder/git)", default_mode, input_fn
-        ).lower()
-        events_dir = ""
-        remote_url = ""
-        branch = "main"
-        if mode in ("icloud", "folder"):
-            default_dir = args.events_dir or (
-                str(detected_icloud_events) if mode == "icloud" else str(Path.cwd() / "events")
-            )
-            events_dir = _prompt_with_default("Events directory path", default_dir, input_fn)
-        elif mode == "git":
-            remote_url = _prompt_with_default("Git remote URL", args.remote_url or "", input_fn)
-            branch = _prompt_with_default("Git branch", args.branch or "main", input_fn)
-
-        collector_type = _prompt_with_default(
-            "Starter collector type (bank_sms/ictrl_phone/simplefin/enable_banking/csv_bridge)",
-            args.collector_type or "bank_sms",
-            input_fn,
-        )
-        default_name = args.collector_name or f"mac-{collector_type.replace('_', '-')}"
-        collector_name = _prompt_with_default("Collector name", default_name, input_fn)
-
-    validate_collector_name(collector_name)
-    delivery = DeliveryConfig(
-        mode=mode,
-        events_dir=events_dir if mode in ("icloud", "folder") else "",
-        remote_url=remote_url if mode == "git" else "",
-        branch=branch if mode == "git" else "main",
+def _handle_setup(args: argparse.Namespace, *, input_fn: InputFn, output_fn: OutputFn) -> int:
+    cfg = Path(args.config).expanduser() if args.config else None
+    types = [item.strip() for item in args.collectors.split(",") if item.strip()] if args.collectors else None
+    return run_setup_wizard(
+        config_path=cfg,
+        non_interactive=bool(args.non_interactive),
+        mode=args.mode,
+        events_dir=args.events_dir,
+        remote_url=args.remote_url,
+        branch=args.branch,
+        collector_types=types,
+        install_launchd=bool(args.install_service),
+        interval_seconds=int(args.interval),
+        input_fn=input_fn,
+        output_fn=output_fn,
     )
-    entry = CollectorEntry(
-        name=collector_name,
-        type=collector_type,
-        enabled=True,
-        options=_default_collector_options(collector_type, collector_name),
-    )
-    config = CollectorConfig(
-        version=CONFIG_VERSION,
-        delivery=delivery,
-        collectors=(entry,),
-    )
-    save_config(config_path, config)
-    output_fn(f"Saved config (0600): {config_path}")
 
-    if mode == "icloud":
-        binary = find_swift_appender()
-        if binary is not None:
-            output_fn(f"Verified macOS coordinated appender: {binary}")
-        else:
-            output_fn(
-                "Warning: kinako-event-append binary not found. Build it before running iCloud mode:\n"
-                "  swift build -c release --package-path swift/kinako-event-append"
-            )
 
-    if args.print_schedule == "launchd":
-        output_fn(
-            render_launchd_plist(
-                executable=shutil.which("kinako-collect") or "kinako-collect",
-                config_path=str(config_path),
-            )
-        )
-    elif args.print_schedule == "cron":
-        output_fn(
-            render_cron_lines(
-                executable=shutil.which("kinako-collect") or "kinako-collect",
-                config_path=str(config_path),
-            )
-        )
-    return 0
+def _require_option_str(entry: CollectorEntry, key: str) -> str:
+    raw = entry.options.get(key)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"Collector {entry.name!r} ({entry.type}) missing required option {key!r}.")
+    return raw.strip()
 
 
 def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Optional[Callable[[], None]]]:
     opts = entry.options
     if entry.type == "bank_sms":
-        db_path = Path(str(opts["chat_db_path"])).expanduser()
+        db_path = Path(_require_option_str(entry, "chat_db_path")).expanduser()
         raw_wm = opts.get("watermark_path")
         wm_path = Path(str(raw_wm)).expanduser() if raw_wm else None
         rules = [BankSMSRule.from_dict(r) for r in opts.get("rules", [])]
@@ -212,6 +118,11 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
 
     if entry.type == "ictrl_phone":
         command = opts.get("command") or ["ictrl"]
+        raw_max_vis = opts.get("max_visual_taps", 1)
+        if type(raw_max_vis) is not int or raw_max_vis not in (0, 1):
+            raise ConfigError(
+                f"Collector {entry.name!r} option 'max_visual_taps' must be 0 or 1 (got {raw_max_vis!r})."
+            )
         client = SubprocessICtrlClient(
             command=list(command),
             timeout_seconds=float(opts.get("timeout_seconds", 30.0)),
@@ -223,6 +134,7 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
             pages=int(opts.get("pages", 3)),
             max_settle_polls=int(opts.get("max_settle_polls", 8)),
             navigate=bool(opts.get("navigate", True)),
+            max_visual_taps=raw_max_vis,
         )
         return collector.collect(), None
 
@@ -255,13 +167,9 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
         return collector.collect(), None
 
     if entry.type == "csv_bridge":
-        csv_path = Path(str(opts["csv_path"])).expanduser()
+        csv_path = Path(_require_option_str(entry, "csv_path")).expanduser()
         mapping = CSVMapping.from_dict(dict(opts.get("mapping") or {}))
-        collector = CSVBridgeCollector(
-            collector_name=entry.name,
-            csv_path=csv_path,
-            mapping=mapping,
-        )
+        collector = CSVBridgeCollector(collector_name=entry.name, csv_path=csv_path, mapping=mapping)
         return collector.collect(), None
 
     raise ConfigError(f"Unsupported collector type: {entry.type!r}")
@@ -299,7 +207,59 @@ def _deliver_events(
     raise ConfigError(f"Unsupported delivery mode: {delivery.mode!r}")
 
 
-def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def _safe_error_code(raw: str, *, fallback: str) -> str:
+    cleaned = (raw or "").strip()
+    if _SAFE_ERROR_CODE_RE.match(cleaned):
+        return cleaned
+    return fallback
+
+
+def _classify_run_failure(exc: Exception) -> Tuple[str, str]:
+    if isinstance(exc, CollectorBlockedError):
+        return "blocked", _safe_error_code(exc.reason, fallback="collector_blocked")
+    if isinstance(exc, DeviceLockedError):
+        return "blocked", "device_locked"
+    if isinstance(exc, (AppenderError, GitPushError)):
+        return "error", _safe_error_code(exc.code, fallback="delivery_error")
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "error", "timeout"
+    return "error", _safe_error_code(type(exc).__name__, fallback="collector_error")
+
+
+def _safe_record_status(
+    delivery: DeliveryConfig,
+    *,
+    collector_name: str,
+    status: str,
+    events_appended: int = 0,
+    error_code: Optional[str] = None,
+    message: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    try:
+        res = record_collector_status(
+            delivery,
+            collector_name=collector_name,
+            status=status,
+            events_appended=events_appended,
+            error_code=error_code,
+            message=message,
+        )
+        return res.to_dict()
+    except (
+        AppenderError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+    ):
+        return None
+
+
+def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: OutputFn) -> int:
     config_path = Path(args.config).expanduser() if args.config else default_config_path()
     config = load_config(config_path)
 
@@ -315,39 +275,102 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
         selected = [entry for entry in config.collectors if entry.enabled]
 
     reports: List[Dict[str, Any]] = []
-    for entry in selected:
-        events, commit_watermark = _collect_from_entry(entry)
-        if args.dry_run:
-            reports.append(
-                {
-                    "collector": entry.name,
-                    "dry_run": True,
-                    "events_collected": len(events),
-                    "sample_ids": [e.id for e in events[:5]],
-                }
-            )
-            continue
+    any_failed = False
 
-        delivery_report = _deliver_events(config.delivery, entry.name, events)
-        if commit_watermark is not None:
-            commit_watermark()
-        reports.append(
-            {
+    for entry in selected:
+        delivered_report: Optional[Dict[str, Any]] = None
+        delivered_appended = 0
+        delivery_succeeded = False
+        try:
+            events, commit_watermark = _collect_from_entry(entry)
+            if args.dry_run:
+                reports.append(
+                    {
+                        "collector": entry.name,
+                        "dry_run": True,
+                        "events_collected": len(events),
+                        "sample_ids": [e.id for e in events[:5]],
+                    }
+                )
+                continue
+
+            delivered_report = _deliver_events(config.delivery, entry.name, events)
+            delivered_appended = int(delivered_report.get("appended", 0))
+            delivery_succeeded = True
+            if commit_watermark is not None:
+                commit_watermark()
+            status_report = _safe_record_status(
+                config.delivery,
+                collector_name=entry.name,
+                status="ok",
+                events_appended=delivered_appended,
+            )
+            item_report: Dict[str, Any] = {
                 "collector": entry.name,
                 "dry_run": False,
                 "events_collected": len(events),
-                "delivery": delivery_report,
+                "delivery": delivered_report,
             }
-        )
+            if status_report is not None:
+                item_report["status"] = status_report
+            reports.append(item_report)
+        except (
+            CollectorBlockedError,
+            DeviceLockedError,
+            AppenderError,
+            GitPushError,
+            ConfigError,
+            EventProtocolError,
+            subprocess.TimeoutExpired,
+            RuntimeError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            any_failed = True
+            if delivery_succeeded:
+                fail_status, fail_code = "error", "watermark_save_failed"
+            else:
+                fail_status, fail_code = _classify_run_failure(exc)
+            raw_msg = (
+                f"subprocess timed out after {exc.timeout}s"
+                if isinstance(exc, subprocess.TimeoutExpired)
+                else str(exc)
+            )
+            fail_msg = sanitize_status_message(raw_msg)
+            error_fn(f"error ({entry.name}): {fail_msg}")
+            status_report = None
+            if not args.dry_run:
+                status_report = _safe_record_status(
+                    config.delivery,
+                    collector_name=entry.name,
+                    status=fail_status,
+                    events_appended=delivered_appended,
+                    error_code=fail_code,
+                    message=fail_msg,
+                )
+                if not args.no_notify:
+                    notify_macos_blocked(entry.name, fail_code, fail_msg)
+            fail_item: Dict[str, Any] = {
+                "collector": entry.name,
+                "dry_run": bool(args.dry_run),
+                "error": fail_msg,
+                "error_code": fail_code,
+                "status": status_report,
+            }
+            if delivered_report is not None:
+                fail_item["delivery"] = delivered_report
+            reports.append(fail_item)
 
     if args.json:
-        output_fn(json.dumps({"results": reports}, ensure_ascii=False, sort_keys=True))
+        output_fn(json.dumps({"ok": not any_failed, "results": reports}, ensure_ascii=False, sort_keys=True))
     else:
         for item in reports:
-            if item["dry_run"]:
-                output_fn(
-                    f"[dry-run] {item['collector']}: {item['events_collected']} event(s) ready"
-                )
+            if "error" in item:
+                output_fn(f"[FAILED] {item['collector']}: {item['error_code']}")
+            elif item["dry_run"]:
+                output_fn(f"[dry-run] {item['collector']}: {item['events_collected']} event(s) ready")
             else:
                 delivery = item["delivery"]
                 output_fn(
@@ -355,15 +378,11 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
                     f"appended={delivery.get('appended', 0)} "
                     f"skipped={delivery.get('skipped_duplicates', 0)}"
                 )
-    return 0
+    return 1 if any_failed else 0
 
 
 def _handle_append(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
-    if args.input:
-        raw_bytes = Path(args.input).expanduser().read_bytes()
-    else:
-        raw_bytes = sys.stdin.buffer.read()
-
+    raw_bytes = Path(args.input).expanduser().read_bytes() if args.input else sys.stdin.buffer.read()
     events, errors = decode_jsonl(raw_bytes)
     if errors:
         first = errors[0]
@@ -391,10 +410,7 @@ def _check_sqlite_read_access(path: Path) -> Tuple[bool, str]:
             return True, f"Readable SQLite database: {path}"
         return False, f"File exists but is not a SQLite database: {path}"
     except PermissionError:
-        return (
-            False,
-            f"Permission denied reading {path}; grant macOS Full Disk Access to the runner.",
-        )
+        return False, f"Permission denied reading {path}; grant macOS Full Disk Access to the runner."
     except OSError as exc:
         return False, f"Unable to open {path}: {exc}"
 
@@ -436,7 +452,7 @@ def _handle_doctor(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
             {
                 "name": "config",
                 "ok": False,
-                "detail": f"Config not found at {config_path}; run 'kinako-collect init'.",
+                "detail": f"Config not found at {config_path}; run 'kinako-collect setup'.",
             }
         )
         ok_all = False
@@ -445,9 +461,7 @@ def _handle_doctor(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
         if config.delivery.mode == "icloud":
             events_dir = Path(config.delivery.events_dir).expanduser()
             explicit_bin = (
-                Path(config.delivery.appender_binary).expanduser()
-                if config.delivery.appender_binary
-                else None
+                Path(config.delivery.appender_binary).expanduser() if config.delivery.appender_binary else None
             )
             resolved_bin = find_swift_appender(explicit_binary=explicit_bin)
             icloud_ok = (sys.platform == "darwin") and (resolved_bin is not None)
@@ -510,13 +524,7 @@ def _handle_doctor(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
             except subprocess.TimeoutExpired:
                 git_ok = False
                 git_detail = f"remote={safe_url} branch={config.delivery.branch} timed out after 20s"
-            checks.append(
-                {
-                    "name": "delivery_git",
-                    "ok": git_ok,
-                    "detail": git_detail,
-                }
-            )
+            checks.append({"name": "delivery_git", "ok": git_ok, "detail": git_detail})
             ok_all = ok_all and git_ok
 
         for entry in config.collectors:
@@ -524,13 +532,7 @@ def _handle_doctor(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
                 raw_db = entry.options.get("chat_db_path")
                 if raw_db:
                     fda_ok, detail = _check_sqlite_read_access(Path(str(raw_db)).expanduser())
-                    checks.append(
-                        {
-                            "name": f"bank_sms_fda:{entry.name}",
-                            "ok": fda_ok,
-                            "detail": detail,
-                        }
-                    )
+                    checks.append({"name": f"bank_sms_fda:{entry.name}", "ok": fda_ok, "detail": detail})
                     ok_all = ok_all and fda_ok
 
     if args.json:
@@ -568,54 +570,49 @@ def _handle_schedule(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="kinako-collect",
-        description="Standalone external event collectors for Kinako Event Protocol v1.",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+def _handle_service(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    action = args.service_action
 
-    init_p = subparsers.add_parser("init", help="Create a collector configuration file.")
-    init_p.add_argument("--config", help="Path to write config JSON.")
-    init_p.add_argument("--non-interactive", action="store_true", help="Skip prompts.")
-    init_p.add_argument("--mode", choices=["icloud", "folder", "git"])
-    init_p.add_argument("--events-dir", help="Events directory for icloud or folder delivery.")
-    init_p.add_argument("--remote-url", help="Git remote URL for git delivery.")
-    init_p.add_argument("--branch", default="main", help="Git branch name.")
-    init_p.add_argument(
-        "--collector-type",
-        choices=["bank_sms", "ictrl_phone", "simplefin", "enable_banking", "csv_bridge"],
-    )
-    init_p.add_argument("--collector-name", help="Collector identifier.")
-    init_p.add_argument("--print-schedule", choices=["launchd", "cron"])
+    if action == "install":
+        info = install_service(
+            config_path=cfg_path,
+            label=args.label,
+            interval_seconds=args.interval,
+            collector_name=args.collector,
+            executable=args.executable,
+        )
+        if args.json:
+            output_fn(json.dumps(info, ensure_ascii=False, sort_keys=True))
+        else:
+            output_fn(f"Installed {info['label']} ({info['plist_path']}, interval={info['interval_seconds']}s)")
+        return 0
 
-    run_p = subparsers.add_parser("run", help="Run enabled collectors and deliver events.")
-    run_p.add_argument("collector_name", nargs="?", help="Optional single collector name.")
-    run_p.add_argument("--config", help="Path to config JSON.")
-    run_p.add_argument("--dry-run", action="store_true", help="Collect without writing or advancing watermarks.")
-    run_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    if action == "uninstall":
+        info = uninstall_service(label=args.label)
+        if args.json:
+            output_fn(json.dumps(info, ensure_ascii=False, sort_keys=True))
+        else:
+            output_fn(f"Uninstalled {info['label']} (removed_plist={info['removed_plist']})")
+        return 0
 
-    append_p = subparsers.add_parser("append", help="Validate and append Event Protocol v1 JSONL.")
-    append_p.add_argument("--target", required=True, help="Target events/<collector>.jsonl file.")
-    append_p.add_argument("--mode", choices=["auto", "icloud", "folder"], default="auto")
-    append_p.add_argument("--input", help="Input JSONL file (defaults to stdin).")
-    append_p.add_argument("--timeout", type=float, default=10.0, help="Coordination timeout in seconds.")
-    append_p.add_argument("--appender-binary", help="Optional path to kinako-event-append binary.")
+    if action == "status":
+        info = service_status(config_path=cfg_path, label=args.label)
+        output_fn(format_service_status_json(info) if args.json else format_service_status_text(info))
+        return 0
 
-    doctor_p = subparsers.add_parser("doctor", help="Check runtime, appender, target, and permissions.")
-    doctor_p.add_argument("--config", help="Path to config JSON.")
-    doctor_p.add_argument("--json", action="store_true", help="Print JSON output.")
+    if action == "logs":
+        logs = read_service_logs(lines=args.lines)
+        if args.json:
+            output_fn(json.dumps(logs, ensure_ascii=False, sort_keys=True))
+        else:
+            output_fn(f"=== stdout ({logs['stdout_path'][0]}) ===")
+            output_fn("\n".join(logs["stdout"]) if logs["stdout"] else "(empty)")
+            output_fn(f"=== stderr ({logs['stderr_path'][0]}) ===")
+            output_fn("\n".join(logs["stderr"]) if logs["stderr"] else "(empty)")
+        return 0
 
-    sched_p = subparsers.add_parser("schedule", help="Generate launchd plist or cron snippet.")
-    sched_p.add_argument("--config", help="Path to config JSON.")
-    sched_p.add_argument("--format", choices=["launchd", "cron"], default="launchd")
-    sched_p.add_argument("--interval", type=int, default=900, help="launchd StartInterval seconds.")
-    sched_p.add_argument("--cron", default="*/15 * * * *", help="Cron expression.")
-    sched_p.add_argument("--collector", help="Optional single collector name.")
-    sched_p.add_argument("--label", default="org.zaxh.kinako.collectors", help="launchd label.")
-    sched_p.add_argument("--executable", help="Executable path for schedule.")
-
-    return parser
+    return 2
 
 
 def main(
@@ -630,22 +627,26 @@ def main(
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.command == "setup":
+            return _handle_setup(args, input_fn=input_fn, output_fn=output_fn)
         if args.command == "init":
             return _handle_init(args, input_fn=input_fn, output_fn=output_fn)
         if args.command == "run":
-            return _handle_run(args, output_fn=output_fn)
+            return _handle_run(args, output_fn=output_fn, error_fn=err_out)
         if args.command == "append":
             return _handle_append(args, output_fn=output_fn)
         if args.command == "doctor":
             return _handle_doctor(args, output_fn=output_fn)
         if args.command == "schedule":
             return _handle_schedule(args, output_fn=output_fn)
+        if args.command == "service":
+            return _handle_service(args, output_fn=output_fn)
         return 2
     except subprocess.TimeoutExpired as exc:
         err_out(f"error: subprocess timed out after {exc.timeout}s")
         return 1
     except (ConfigError, EventProtocolError, RuntimeError, OSError, ValueError) as exc:
-        err_out(f"error: {exc}")
+        err_out(f"error: {sanitize_status_message(str(exc))}")
         return 1
 
 

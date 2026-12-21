@@ -3,7 +3,7 @@ import Foundation
 
 /// Fail-closed macOS coordinated JSONL appender for Kinako Event Protocol v1 files.
 public struct EventAppender: Sendable {
-    private let environment: EventAppenderEnvironment
+    let environment: EventAppenderEnvironment
 
     public init(environment: EventAppenderEnvironment = .live) {
         self.environment = environment
@@ -130,7 +130,7 @@ public struct EventAppender: Sendable {
 
     // MARK: - Coordination & Timeout
 
-    private func coordinateWithTimeout(
+    func coordinateWithTimeout(
         url: URL,
         expectedNormalizedPath: String,
         timeoutSeconds: TimeInterval,
@@ -207,7 +207,7 @@ public struct EventAppender: Sendable {
 
     /// Inspects every parent component and the target file using `lstat` plus iCloud Form A/B and conflict checks.
     /// Returns `true` if the target currently exists as a regular downloaded file, or `false` if absent.
-    private func inspectPath(_ normalizedPath: String) throws -> Bool {
+    func inspectPath(_ normalizedPath: String, allowUnresolvedConflicts: Bool = false) throws -> Bool {
         let components = Self.pathComponents(of: normalizedPath)
         guard !components.isEmpty else {
             throw EventAppenderError.invalidArguments("Target path cannot be root")
@@ -241,7 +241,7 @@ public struct EventAppender: Sendable {
                             "iCloud dataless file is not downloaded: \(current)"
                         )
                     }
-                    if environment.unresolvedConflictCount(targetURL) > 0 {
+                    if !allowUnresolvedConflicts, environment.unresolvedConflictCount(targetURL) > 0 {
                         throw EventAppenderError.unresolvedCloudConflict(
                             "Unresolved iCloud conflict versions exist for \(current)"
                         )
@@ -290,7 +290,7 @@ public struct EventAppender: Sendable {
         }
     }
 
-    private func ensureParentDirectoriesSafe(for normalizedPath: String) throws {
+    func ensureParentDirectoriesSafe(for normalizedPath: String) throws {
         let components = Self.pathComponents(of: normalizedPath)
         guard components.count >= 2 else { return }
 
@@ -328,7 +328,7 @@ public struct EventAppender: Sendable {
         }
     }
 
-    private static func readRegularFileNoFollow(path: String) throws -> Data {
+    static func readRegularFileNoFollow(path: String) throws -> Data {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             let err = errno

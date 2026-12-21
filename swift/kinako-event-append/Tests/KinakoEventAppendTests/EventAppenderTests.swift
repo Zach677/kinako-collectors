@@ -476,6 +476,24 @@ struct EventAppenderTests {
             timeoutSeconds: 12.5
         )))
 
+        let parsedStatus = try CLIAction.parse([
+            "--write-status",
+            "--min-interval", "21600",
+            "--target", "/tmp/events/_status/mac-chatdb.json",
+            "--timeout", "8",
+        ])
+        #expect(parsedStatus == .writeStatus(CLIOptions(
+            targetPath: "/tmp/events/_status/mac-chatdb.json",
+            inputPath: nil,
+            timeoutSeconds: 8.0,
+            minIntervalSeconds: 21600.0
+        )))
+
+        let minIntervalWithoutStatus = #expect(throws: EventAppenderError.self) {
+            _ = try CLIAction.parse(["--target", "/tmp/a.jsonl", "--min-interval", "60"])
+        }
+        #expect(minIntervalWithoutStatus?.code == "invalid_arguments")
+
         let missingTarget = #expect(throws: EventAppenderError.self) {
             _ = try CLIAction.parse(["--timeout", "5"])
         }
@@ -490,6 +508,162 @@ struct EventAppenderTests {
             _ = try CLIAction.parse(["--target", "/tmp/a.jsonl", "--bogus"])
         }
         #expect(unknownFlag?.code == "invalid_arguments")
+    }
+
+    @Test("writeStatus persists canonical JSON, enforces coordinator-side throttle and LWW, and resolves valid conflicts")
+    func writeStatusLWWAndConflictResolution() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appendingPathComponent("events/_status/mac-chatdb.json")
+        let appender = EventAppender()
+
+        let firstPayload = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":2,\"last_event_at\":\"2026-04-15T10:00:00Z\",\"last_success_at\":\"2026-04-15T10:00:00Z\",\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}\n".utf8)
+        let r1 = try appender.writeStatus(incomingData: firstPayload, to: target.path, minIntervalSeconds: 21600)
+        #expect(r1.didWrite == true)
+        #expect(r1.status == "ok")
+        #expect(r1.updatedAt == "2026-04-15T10:00:00Z")
+
+        // Authoritative 6h throttle inside coordinator blocks an ok/0-event write 1 second later.
+        let oneSecLater = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":0,\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:01Z\"}\n".utf8)
+        let rThrottled = try appender.writeStatus(incomingData: oneSecLater, to: target.path, minIntervalSeconds: 21600)
+        #expect(rThrottled.didWrite == false)
+        #expect(rThrottled.skippedReason == "throttled_6h")
+        #expect(rThrottled.updatedAt == "2026-04-15T10:00:00Z")
+
+        // Stale incoming status must not overwrite newer disk status.
+        let stalePayload = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":0,\"schema_version\":1,\"status\":\"error\",\"updated_at\":\"2026-04-15T09:00:00Z\"}\n".utf8)
+        let r2 = try appender.writeStatus(incomingData: stalePayload, to: target.path)
+        #expect(r2.didWrite == false)
+        #expect(r2.status == "ok")
+        #expect(r2.updatedAt == "2026-04-15T10:00:00Z")
+
+        // Conflict version with newer updated_at wins over both current and incoming, and gets resolved.
+        let resolvedFlag = CancelFlag()
+        let conflictPayload = Data("{\"collector\":\"mac-chatdb\",\"error_code\":\"captcha\",\"events_appended\":0,\"schema_version\":1,\"status\":\"blocked\",\"updated_at\":\"2026-04-15T12:00:00Z\"}\n".utf8)
+        let conflictEnv = EventAppenderEnvironment(
+            unresolvedConflictCount: { _ in 1 },
+            loadStatusConflicts: { _ in
+                [StatusConflictSnapshot(data: conflictPayload) {
+                    resolvedFlag.markCancelled()
+                }]
+            }
+        )
+        let conflictAppender = EventAppender(environment: conflictEnv)
+        let midPayload = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":1,\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T11:00:00Z\"}\n".utf8)
+        let r3 = try conflictAppender.writeStatus(incomingData: midPayload, to: target.path)
+        #expect(r3.didWrite == true)
+        #expect(r3.status == "blocked")
+        #expect(r3.updatedAt == "2026-04-15T12:00:00Z")
+        #expect(r3.resolvedConflicts == 1)
+        #expect(resolvedFlag.wasCancelled == true)
+        let persistedR3 = try JSONSerialization.jsonObject(with: Data(contentsOf: target)) as? [String: Any]
+        #expect(persistedR3?["last_event_at"] as? String == "2026-04-15T10:00:00Z")
+        #expect(persistedR3?["last_success_at"] as? String == "2026-04-15T10:00:00Z")
+
+        // B7: Conflict with newer ok (no last_event_at) + throttled incoming must preserve current's last_event_at
+        // and keep conflict baseline's updated_at instead of bypassing the 6h coarse throttle.
+        let b7Target = dir.appendingPathComponent("events/_status/b7-col.json")
+        let b7Current = Data("{\"collector\":\"b7-col\",\"error_code\":\"watermark_save_failed\",\"events_appended\":1,\"last_event_at\":\"2026-04-15T10:01:00Z\",\"schema_version\":1,\"status\":\"error\",\"updated_at\":\"2026-04-15T10:01:00Z\"}\n".utf8)
+        _ = try appender.writeStatus(incomingData: b7Current, to: b7Target.path)
+        let b7Conflict = Data("{\"collector\":\"b7-col\",\"events_appended\":0,\"last_success_at\":\"2026-04-15T10:02:00Z\",\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:02:00Z\"}\n".utf8)
+        let b7Incoming = Data("{\"collector\":\"b7-col\",\"events_appended\":0,\"last_success_at\":\"2026-04-15T10:03:00Z\",\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:03:00Z\"}\n".utf8)
+        let b7Resolved = CancelFlag()
+        let b7Appender = EventAppender(environment: EventAppenderEnvironment(
+            unresolvedConflictCount: { _ in 1 },
+            loadStatusConflicts: { _ in [StatusConflictSnapshot(data: b7Conflict) { b7Resolved.markCancelled() }] }
+        ))
+        let rB7 = try b7Appender.writeStatus(incomingData: b7Incoming, to: b7Target.path, minIntervalSeconds: 21600)
+        #expect(rB7.didWrite == true)
+        #expect(rB7.status == "ok")
+        #expect(rB7.updatedAt == "2026-04-15T10:02:00Z")
+        #expect(rB7.resolvedConflicts == 1)
+        #expect(b7Resolved.wasCancelled == true)
+        let persistedB7 = try JSONSerialization.jsonObject(with: Data(contentsOf: b7Target)) as? [String: Any]
+        #expect(persistedB7?["last_event_at"] as? String == "2026-04-15T10:01:00Z")
+        #expect(persistedB7?["last_success_at"] as? String == "2026-04-15T10:02:00Z")
+    }
+
+    @Test("writeStatus fails closed on corrupt/foreign/non-UTC conflicts, floats, symlinks, and placeholders")
+    func writeStatusFailClosedGuards() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let validPayload = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":0,\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}\n".utf8)
+        let appender = EventAppender()
+
+        // 1. Reject float schema_version (1.0) and float events_appended (2.0).
+        let floatVersion = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":0,\"schema_version\":1.0,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}\n".utf8)
+        let floatTarget = dir.appendingPathComponent("float.json")
+        let floatErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: floatVersion, to: floatTarget.path)
+        }
+        #expect(floatErr?.code == "invalid_incoming_payload")
+
+        let floatEvents = Data("{\"collector\":\"mac-chatdb\",\"events_appended\":2.0,\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}\n".utf8)
+        let floatEventsErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: floatEvents, to: floatTarget.path)
+        }
+        #expect(floatEventsErr?.code == "invalid_incoming_payload")
+
+        // 2. Reject invalid, foreign-collector, and non-UTC conflict versions without calling resolveAndRemove.
+        let invalidConflicts: [(Data, String)] = [
+            (Data("broken-json".utf8), "corrupt_existing_file"),
+            (Data("{\"collector\":\"other-col\",\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}".utf8), "unresolved_cloud_conflict"),
+            (Data("{\"collector\":\"mac-chatdb\",\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00+08:00\"}".utf8), "corrupt_existing_file"),
+        ]
+        for (badConflictData, expectedCode) in invalidConflicts {
+            let removedFlag = CancelFlag()
+            let badEnv = EventAppenderEnvironment(
+                unresolvedConflictCount: { _ in 1 },
+                loadStatusConflicts: { _ in
+                    [StatusConflictSnapshot(data: badConflictData) {
+                        removedFlag.markCancelled()
+                    }]
+                }
+            )
+            let badTarget = dir.appendingPathComponent("conflict-\(expectedCode).json")
+            let err = #expect(throws: EventAppenderError.self) {
+                _ = try EventAppender(environment: badEnv).writeStatus(incomingData: validPayload, to: badTarget.path)
+            }
+            #expect(err?.code == expectedCode)
+            #expect(removedFlag.wasCancelled == false)
+            #expect(FileManager.default.fileExists(atPath: badTarget.path) == false)
+        }
+
+        // 3. Reject non-.json targets (prevents clobbering .bean files).
+        let beanPath = dir.appendingPathComponent("main.bean")
+        let nonJsonErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: validPayload, to: beanPath.path)
+        }
+        #expect(nonJsonErr?.code == "invalid_arguments")
+
+        // 4. Reject .icloud Form A placeholder.
+        let statusDir = dir.appendingPathComponent("_status")
+        try FileManager.default.createDirectory(at: statusDir, withIntermediateDirectories: true)
+        let placeholder = statusDir.appendingPathComponent(".mac-chatdb.json.icloud")
+        try Data("placeholder".utf8).write(to: placeholder)
+        let placeholderTarget = statusDir.appendingPathComponent("mac-chatdb.json")
+        let phErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: validPayload, to: placeholderTarget.path)
+        }
+        #expect(phErr?.code == "cloud_file_not_downloaded")
+
+        // 5. Reject mismatched collector on existing disk file.
+        let badTarget = dir.appendingPathComponent("other.json")
+        try Data("{\"collector\":\"other-collector\",\"events_appended\":0,\"schema_version\":1,\"status\":\"ok\",\"updated_at\":\"2026-04-15T10:00:00Z\"}\n".utf8).write(to: badTarget)
+        let mismatchErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: validPayload, to: badTarget.path)
+        }
+        #expect(mismatchErr?.code == "corrupt_existing_file")
+
+        // 6. Reject symlink target.
+        let symlinkTarget = dir.appendingPathComponent("link.json")
+        try FileManager.default.createSymbolicLink(atPath: symlinkTarget.path, withDestinationPath: badTarget.path)
+        let symErr = #expect(throws: EventAppenderError.self) {
+            _ = try appender.writeStatus(incomingData: validPayload, to: symlinkTarget.path)
+        }
+        #expect(symErr?.code == "symlink_not_allowed")
     }
 }
 

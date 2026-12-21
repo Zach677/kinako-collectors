@@ -11,13 +11,24 @@ from typing import Any, Callable, Dict, List, Optional
 
 from kinako_collectors.collectors.ictrl_phone import (
     CollectorBlockedError,
+    DEFAULT_MAX_DISMISS_ROUNDS,
     DeviceLockedError,
     ICtrlPhoneCollector,
     SubprocessICtrlClient,
+    VisualTapBudget,
     dismiss_interruptions,
     parse_alipay_collection,
     parse_wechat_collection,
 )
+from kinako_collectors.collectors.ictrl_safety import (
+    decode_png_rgb_rgba,
+    encode_png_rgb_rgba,
+)
+
+
+def _make_solid_png(width: int, height: int, *, channels: int = 3) -> bytes:
+    pixels = bytes([240] * (width * height * channels))
+    return encode_png_rgb_rgba(width, height, channels, pixels)
 
 
 class FakeICtrlClient:
@@ -31,6 +42,7 @@ class FakeICtrlClient:
         collections: Optional[List[Dict[str, Any]]] = None,
         launch_response: Optional[Dict[str, Any]] = None,
         tap_responder: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        screenshot_bytes: Optional[bytes] = None,
     ) -> None:
         self._device_info = device_info
         self._states = list(screen_states)
@@ -39,6 +51,7 @@ class FakeICtrlClient:
         self._collections = list(collections or [])
         self._launch_response = launch_response if launch_response is not None else {"ok": True}
         self._tap_responder = tap_responder
+        self._screenshot_bytes = screenshot_bytes if screenshot_bytes is not None else _make_solid_png(780, 1688)
         self.taps: List[Dict[str, Any]] = []
         self.launched: List[str] = []
         self.springboard_queries: List[str] = []
@@ -99,7 +112,7 @@ class FakeICtrlClient:
 
     def screenshot(self) -> Optional[bytes]:
         self.screenshots_taken += 1
-        return b"PNG-FAKE"
+        return self._screenshot_bytes
 
 
 class ICtrlPhoneTests(unittest.TestCase):
@@ -150,21 +163,25 @@ class ICtrlPhoneTests(unittest.TestCase):
             self.assertEqual(client.collect_calls, 0)
 
         # 4. tap returns blocked_by=rate_limit during promo dismissal -> zero subsequent page_source/collect calls
+        promo_state = {
+            "promo_popup": {
+                "buttons": [
+                    {"label": "关闭", "ref": "close-1", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}},
+                ]
+            },
+            "settle": {"stable": False},
+        }
         c_tap = FakeICtrlClient(
-            device_info={"system": {"screen_locked": False}},
-            screen_states=[
-                {
-                    "promo_popup": {"buttons": [{"label": "关闭", "ref": "close-1"}]},
-                    "settle": {"stable": False},
-                }
-            ],
+            device_info={"system": {"screen_locked": False, "width": 390, "height": 844}},
+            screen_states=[promo_state, promo_state],
             tap_responder=lambda _t: {"blocked_by": "rate_limit"},
         )
         with self.assertRaises(CollectorBlockedError) as ctx:
             ICtrlPhoneCollector(collector_name="mac-ictrl", client=c_tap, apps=("wechat",)).collect()
         self.assertEqual(ctx.exception.reason, "rate_limit")
         self.assertEqual(c_tap.taps, [{"ref": "close-1"}])
-        self.assertEqual(c_tap.page_source_calls, 1)
+        # Initial page_source + mandatory pre-tap page_source re-fetch; zero post-tap calls.
+        self.assertEqual(c_tap.page_source_calls, 2)
         self.assertEqual(c_tap.collect_calls, 0)
 
         # 5. find_element returns blocked_by during navigation -> stops immediately
@@ -221,11 +238,15 @@ class ICtrlPhoneTests(unittest.TestCase):
 
     def test_persistent_popup_after_max_rounds_raises_persistent_overlay_never_collects(self) -> None:
         persistent_state = {
-            "promo_popup": {"buttons": [{"label": "关闭", "ref": "close-btn"}]},
+            "promo_popup": {
+                "buttons": [
+                    {"label": "关闭", "ref": "close-btn", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}},
+                ]
+            },
             "settle": {"stable": False},
         }
         client = FakeICtrlClient(
-            device_info={"system": {"screen_locked": False}},
+            device_info={"system": {"screen_locked": False, "width": 390, "height": 844}},
             screen_states=[dict(persistent_state) for _ in range(10)],
             collections=[{"transactions": []}],
         )
@@ -238,27 +259,37 @@ class ICtrlPhoneTests(unittest.TestCase):
         with self.assertRaises(CollectorBlockedError) as ctx:
             collector.collect()
         self.assertEqual(ctx.exception.reason, "persistent_overlay")
-        self.assertEqual(len(client.taps), 5)
+        self.assertEqual(len(client.taps), DEFAULT_MAX_DISMISS_ROUNDS)
         self.assertEqual(client.collect_calls, 0)
 
     def test_dismisses_springboard_alert_by_ref_and_promo_safely_never_tapping_forbidden(self) -> None:
+        sb_state = {"system_alert": True, "settle": {"stable": False}}
+        promo_state = {
+            "promo_popup": {
+                "buttons": [
+                    {"label": "立即领取", "ref": "promo-claim", "x": 200, "y": 500},
+                    {"label": "取消订单", "ref": "promo-order", "x": 200, "y": 600},
+                    {"label": "关闭", "x": 200, "y": 700},
+                ]
+            },
+            "settle": {"stable": False},
+        }
         client = FakeICtrlClient(
-            device_info={"system": {"screen_locked": False}},
+            device_info={"system": {"screen_locked": False, "width": 390, "height": 844}},
             springboard_by_label={
-                "取消": {"ref": "sb-cancel-1", "label": "取消", "visibility": "visible", "match_count": 1},
+                "取消": {
+                    "ref": "sb-cancel-1",
+                    "label": "取消",
+                    "visibility": "visible",
+                    "match_count": 1,
+                    "frame": {"x": 120, "y": 420, "width": 100, "height": 44},
+                },
             },
             screen_states=[
-                {"system_alert": True, "settle": {"stable": False}},
-                {
-                    "promo_popup": {
-                        "buttons": [
-                            {"label": "立即领取", "ref": "promo-claim", "x": 200, "y": 500},
-                            {"label": "取消订单", "ref": "promo-order", "x": 200, "y": 600},
-                            {"label": "关闭", "x": 200, "y": 700},
-                        ]
-                    },
-                    "settle": {"stable": False},
-                },
+                sb_state,
+                sb_state,  # pre-tap re-fetch confirms system_alert still active
+                promo_state,
+                promo_state,  # pre-tap re-fetch confirms promo still active & safe
                 {"settle": {"stable": True}},
             ],
             collections=[
@@ -301,26 +332,413 @@ class ICtrlPhoneTests(unittest.TestCase):
         self.assertEqual(events[1].balance_after, "420.80")
         self.assertIs(events[1].complete_day, False)
 
-    def test_unrecognized_covering_layer_stops_by_default_and_supports_opt_in_locator(self) -> None:
-        state = {"covering_layer": True, "close_candidates": [{"label": "立即开通", "x": 10, "y": 10}]}
-        client = FakeICtrlClient(
-            device_info={"system": {"screen_locked": False}},
+    def test_tier1_and_springboard_require_pre_tap_refetch_and_bar_safety(self) -> None:
+        dev_info = {"system": {"screen_locked": False, "width": 390, "height": 844}}
+
+        # 1. Countdown promo disappears before pre-tap re-fetch -> 0 taps!
+        c_gone = FakeICtrlClient(device_info=dev_info, screen_states=[{"settle": {"stable": True}}])
+        res = dismiss_interruptions(
+            c_gone,
+            {"promo_popup": {"buttons": [{"label": "Close", "x": 200, "y": 500}]}},
+            device_info=dev_info,
+        )
+        self.assertTrue(res["settle"]["stable"])
+        self.assertEqual(c_gone.taps, [])
+        self.assertEqual(c_gone.page_source_calls, 1)
+
+        # 2. Tier 1 coordinate inside top 96pt bar MUST be rejected (0 taps).
+        top_bar_promo = {"promo_popup": {"buttons": [{"label": "Close", "x": 300, "y": 50}]}}
+        c_bar = FakeICtrlClient(device_info=dev_info, screen_states=[top_bar_promo])
+        with self.assertRaises(CollectorBlockedError) as ctx_bar:
+            dismiss_interruptions(c_bar, top_bar_promo, device_info=dev_info)
+        self.assertEqual(ctx_bar.exception.reason, "unsafe_tap_clearance")
+        self.assertEqual(c_bar.taps, [])
+
+        # 3. SpringBoard alert disappears before pre-tap re-fetch -> 0 taps!
+        c_sb_gone = FakeICtrlClient(
+            device_info=dev_info,
+            springboard_by_label={
+                "取消": {
+                    "ref": "sb-1",
+                    "label": "取消",
+                    "visibility": "visible",
+                    "frame": {"x": 120, "y": 420, "width": 100, "height": 44},
+                }
+            },
             screen_states=[{"settle": {"stable": True}}],
         )
-        with self.assertRaises(CollectorBlockedError) as ctx:
-            dismiss_interruptions(client, state, close_locator=None)
-        self.assertEqual(ctx.exception.reason, "unrecognized_overlay")
-        self.assertEqual(client.taps, [])
-        self.assertEqual(client.screenshots_taken, 0)
+        res_sb = dismiss_interruptions(c_sb_gone, {"system_alert": True}, device_info=dev_info)
+        self.assertTrue(res_sb["settle"]["stable"])
+        self.assertEqual(c_sb_gone.taps, [])
 
-        final_state = dismiss_interruptions(
-            client,
-            state,
-            close_locator=lambda _st, _img: (350.0, 80.0),
+        # 4. B1: Ref-only without geometry, point-to-frame shift, mixed safe frame + top-bar coords,
+        #    and SpringBoard button shifting into top bar MUST all be rejected with 0 taps.
+        ref_only_promo = {"promo_popup": {"buttons": [{"label": "Close", "ref": "r"}]}}
+        c_ref = FakeICtrlClient(device_info=dev_info, screen_states=[ref_only_promo])
+        with self.assertRaises(CollectorBlockedError) as ctx_ref:
+            dismiss_interruptions(c_ref, ref_only_promo, device_info=dev_info)
+        self.assertEqual(ctx_ref.exception.reason, "unsafe_tap_clearance")
+        self.assertEqual(c_ref.taps, [])
+
+        pt_promo = {"promo_popup": {"buttons": [{"label": "Close", "x": 120, "y": 310}]}}
+        fr_promo = {"promo_popup": {"buttons": [{"label": "Close", "frame": {"x": 320, "y": 150, "width": 30, "height": 30}}]}}
+        c_p2f = FakeICtrlClient(device_info=dev_info, screen_states=[fr_promo])
+        with self.assertRaises(CollectorBlockedError) as ctx_p2f:
+            dismiss_interruptions(c_p2f, pt_promo, device_info=dev_info)
+        self.assertEqual(ctx_p2f.exception.reason, "overlay_shifted")
+        self.assertEqual(c_p2f.taps, [])
+
+        mixed_promo = {
+            "promo_popup": {
+                "buttons": [{"label": "Close", "frame": {"x": 320, "y": 150, "width": 30, "height": 30}, "x": 300, "y": 50}]
+            }
+        }
+        c_mixed = FakeICtrlClient(device_info=dev_info, screen_states=[mixed_promo])
+        with self.assertRaises(CollectorBlockedError) as ctx_mixed:
+            dismiss_interruptions(c_mixed, mixed_promo, device_info=dev_info)
+        self.assertEqual(ctx_mixed.exception.reason, "unsafe_tap_clearance")
+        self.assertEqual(c_mixed.taps, [])
+
+        sb_btn = {"label": "Cancel", "ref": "s", "frame": {"x": 200, "y": 330, "width": 80, "height": 40}}
+        sb_moved = dict(sb_btn, frame={"x": 200, "y": 50, "width": 80, "height": 40})
+        c_sb_shift = FakeICtrlClient(
+            device_info=dev_info,
+            springboard_by_label={"Cancel": sb_btn},
+            screen_states=[{"system_alert": True, "buttons": [sb_moved]}],
         )
-        self.assertTrue(final_state["settle"]["stable"])
-        self.assertEqual(client.screenshots_taken, 1)
-        self.assertEqual(client.taps, [{"x": 350.0, "y": 80.0}])
+        with self.assertRaises(CollectorBlockedError) as ctx_sb_shift:
+            dismiss_interruptions(c_sb_shift, {"system_alert": True, "buttons": [sb_btn]}, device_info=dev_info)
+        self.assertEqual(ctx_sb_shift.exception.reason, "overlay_shifted")
+        self.assertEqual(c_sb_shift.taps, [])
+
+    def test_security_challenge_hard_stops_including_paginated_collect_and_no_false_positive_on_bills(self) -> None:
+        for text in ("请输入图形验证码", "拖动滑块完成验证", "请输入支付密码", "Face ID 验证", "Confirm Payment"):
+            client = FakeICtrlClient(
+                device_info={"system": {"screen_locked": False, "width": 390, "height": 844}},
+                screen_states=[
+                    {
+                        "covering_layer": True,
+                        "title": text,
+                        "promo_popup": {"buttons": [{"label": "关闭", "ref": "close-1"}]},
+                    }
+                ],
+            )
+            with self.assertRaises(CollectorBlockedError) as ctx:
+                ICtrlPhoneCollector(collector_name="mac-ictrl", client=client, apps=("wechat",), navigate=False).collect()
+            self.assertEqual(ctx.exception.reason, "security_challenge")
+            self.assertEqual(client.taps, [])
+
+        # B4: Security prompt inside paginated collect.pages (text AND elements) halts before launching 2nd app.
+        for bad_page in ({"text": "Enter password"}, {"elements": [{"label": "Enter password"}]}):
+            c_pages = FakeICtrlClient(
+                device_info={"system": {"screen_locked": False}},
+                screen_states=[{"settle": {"stable": True}}, {"settle": {"stable": True}}],
+                collections=[
+                    {"pages": [{"transactions": []}, bad_page]},
+                    {"transactions": []},
+                ],
+            )
+            with self.assertRaises(CollectorBlockedError) as ctx_pages:
+                ICtrlPhoneCollector(
+                    collector_name="mac-ictrl",
+                    client=c_pages,
+                    apps=("wechat", "alipay"),
+                    navigate=False,
+                ).collect()
+            self.assertEqual(ctx_pages.exception.reason, "security_challenge")
+            self.assertEqual(c_pages.launched, ["com.tencent.xin"])
+            self.assertEqual(c_pages.collect_calls, 1)
+
+        # Normal bills list mentioning a merchant like "智能密码锁" without an active overlay must NOT hard-stop.
+        normal_client = FakeICtrlClient(
+            device_info={"system": {"screen_locked": False}},
+            screen_states=[{"settle": {"stable": True}, "text": "账单\n智能密码锁\n-50.00"}],
+            collections=[
+                {
+                    "transactions": [
+                        {
+                            "time": "2026-04-15 10:00:00",
+                            "amount": "-50.00",
+                            "merchant": "智能密码锁",
+                            "trade_no": "WX-LOCK-1",
+                        }
+                    ]
+                }
+            ],
+        )
+        events = ICtrlPhoneCollector(
+            collector_name="mac-ictrl",
+            client=normal_client,
+            apps=("wechat",),
+            navigate=False,
+        ).collect()
+        self.assertEqual(len(events), 1)
+
+    def test_tier2_unlabeled_geometry_filters_images_nested_forbidden_screen_change_and_bars(self) -> None:
+        dev_info = {"system": {"screen_locked": False, "width": 390, "height": 844}}
+
+        # 1. Button inside top 96pt bar or within 24pt of forbidden button MUST be rejected.
+        unsafe_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 120, "width": 330, "height": 480},
+            "elements": [
+                {"role": "button", "label": "", "ref": "in-nav-bar", "frame": {"x": 340, "y": 50, "width": 32, "height": 32}},
+                {"role": "button", "label": "立即开通", "ref": "claim-btn", "frame": {"x": 115, "y": 560, "width": 160, "height": 44}},
+                {"role": "button", "label": "", "ref": "too-close-x", "frame": {"x": 180, "y": 612, "width": 30, "height": 30}},
+            ],
+        }
+        c_unsafe = FakeICtrlClient(device_info=dev_info, screen_states=[{"settle": {"stable": True}}])
+        with self.assertRaises(CollectorBlockedError) as ctx_unsafe:
+            dismiss_interruptions(c_unsafe, unsafe_state, device_info=dev_info)
+        self.assertEqual(ctx_unsafe.exception.reason, "unrecognized_overlay")
+        self.assertEqual(c_unsafe.taps, [])
+
+        # 2. B2: Non-button image & nested forbidden child inside button container MUST be rejected.
+        nested_bad_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "elements": [
+                {"role": "image", "frame": {"x": 320, "y": 150, "width": 30, "height": 30}},
+                {
+                    "role": "button",
+                    "frame": {"x": 300, "y": 140, "width": 70, "height": 60},
+                    "children": [{"label": "Claim"}],
+                },
+            ],
+        }
+        c_nested = FakeICtrlClient(device_info=dev_info, screen_states=[nested_bad_state])
+        with self.assertRaises(CollectorBlockedError) as ctx_nested:
+            dismiss_interruptions(c_nested, nested_bad_state, device_info=dev_info)
+        self.assertEqual(ctx_nested.exception.reason, "unrecognized_overlay")
+        self.assertEqual(c_nested.taps, [])
+
+        # Also reject unlabeled button overlapping parent container with nested forbidden child
+        # (both when child lacks frame AND when child carries its own narrower text frame).
+        for claim_child in ({"label": "Claim"}, {"label": "Claim", "frame": {"x": 190, "y": 150, "width": 60, "height": 20}}):
+            nested_btn_state = {
+                "covering_layer": True,
+                "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+                "elements": [
+                    {"role": "button", "ref": "inside-claim", "frame": {"x": 320, "y": 150, "width": 30, "height": 30}},
+                    {
+                        "role": "button",
+                        "frame": {"x": 150, "y": 140, "width": 210, "height": 60},
+                        "children": [claim_child],
+                    },
+                ],
+            }
+            c_nested2 = FakeICtrlClient(device_info=dev_info, screen_states=[nested_btn_state])
+            with self.assertRaises(CollectorBlockedError) as ctx_nested2:
+                dismiss_interruptions(c_nested2, nested_btn_state, device_info=dev_info)
+            self.assertEqual(ctx_nested2.exception.reason, "unrecognized_overlay")
+            self.assertEqual(c_nested2.taps, [])
+
+        # B2: Roleless decorative descendant inside a normal `buttons` entry MUST NOT become a Tier 2 candidate.
+        btn_child_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "buttons": [
+                {
+                    "role": "button",
+                    "label": "Details",
+                    "frame": {"x": 150, "y": 140, "width": 210, "height": 60},
+                    "children": [{"frame": {"x": 320, "y": 150, "width": 30, "height": 30}}],
+                }
+            ],
+        }
+        c_btn_child = FakeICtrlClient(device_info=dev_info, screen_states=[btn_child_state])
+        with self.assertRaises(CollectorBlockedError) as ctx_btn_child:
+            dismiss_interruptions(c_btn_child, btn_child_state, device_info=dev_info)
+        self.assertEqual(ctx_btn_child.exception.reason, "unrecognized_overlay")
+        self.assertEqual(c_btn_child.taps, [])
+
+        # Missing explicit overlay_frame MUST fail closed.
+        no_overlay_frame = {
+            "covering_layer": True,
+            "elements": [{"role": "button", "ref": "stray-x", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}}],
+        }
+        c_no_ov = FakeICtrlClient(device_info=dev_info, screen_states=[no_overlay_frame])
+        with self.assertRaises(CollectorBlockedError) as ctx_no_ov:
+            dismiss_interruptions(c_no_ov, no_overlay_frame, device_info=dev_info)
+        self.assertEqual(ctx_no_ov.exception.reason, "unrecognized_overlay")
+        self.assertEqual(c_no_ov.taps, [])
+
+        # 3. B3: Screen bounds shrinking on pre-tap re-fetch MUST abort with overlay_shifted!
+        lower_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "elements": [{"role": "button", "ref": "low-x", "frame": {"x": 180, "y": 610, "width": 30, "height": 30}}],
+        }
+        shrunk_state = dict(lower_state, screen={"width": 375, "height": 667})
+        c_shrunk = FakeICtrlClient(device_info=dev_info, screen_states=[shrunk_state])
+        with self.assertRaises(CollectorBlockedError) as ctx_shrunk:
+            dismiss_interruptions(c_shrunk, lower_state, device_info=dev_info)
+        self.assertEqual(ctx_shrunk.exception.reason, "overlay_shifted")
+        self.assertEqual(c_shrunk.taps, [])
+
+        # 4. Single valid clickable unlabeled close button >= 24pt from forbidden button taps by ref after pre-tap re-fetch.
+        safe_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "elements": [
+                {"role": "button", "label": "立即开通", "ref": "claim-btn", "frame": {"x": 115, "y": 480, "width": 160, "height": 44}},
+                {"role": "button", "label": "", "ref": "safe-x-ref", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}},
+            ],
+        }
+        c_safe = FakeICtrlClient(
+            device_info=dev_info,
+            screen_states=[safe_state, {"settle": {"stable": True}}],
+        )
+        final = dismiss_interruptions(c_safe, safe_state, device_info=dev_info)
+        self.assertTrue(final["settle"]["stable"])
+        self.assertEqual(c_safe.taps, [{"ref": "safe-x-ref"}])
+        self.assertEqual(c_safe.screenshots_taken, 0)
+
+    def test_tier3_set_of_mark_renders_numbered_png_handles_race_shift_and_enforces_hard_1_tap_cap(self) -> None:
+        dev_info = {"system": {"screen_locked": False, "width": 390, "height": 844}}
+
+        # B5: Hard cap <= 1 cannot be raised above 1 via constructor or budget.
+        with self.assertRaises(ValueError):
+            VisualTapBudget(max_taps=2)
+        with self.assertRaises(ValueError):
+            ICtrlPhoneCollector(
+                collector_name="mac-ictrl",
+                client=FakeICtrlClient(device_info=dev_info, screen_states=[]),
+                max_visual_taps=2,
+            )
+
+        two_candidates_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "elements": [
+                {"role": "button", "label": "立即开通", "ref": "claim-btn", "frame": {"x": 115, "y": 460, "width": 160, "height": 44}},
+                {"role": "button", "label": "", "ref": "top-right-x", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}},
+                {"role": "button", "label": "", "ref": "bottom-center-x", "frame": {"x": 180, "y": 608, "width": 30, "height": 30}},
+            ],
+        }
+
+        # 1. Ambiguous 2 unlabeled candidates without selector fails closed.
+        c_no_sel = FakeICtrlClient(device_info=dev_info, screen_states=[{"settle": {"stable": True}}])
+        with self.assertRaises(CollectorBlockedError) as ctx_amb:
+            dismiss_interruptions(c_no_sel, two_candidates_state, device_info=dev_info)
+        self.assertEqual(ctx_amb.exception.reason, "unrecognized_overlay")
+        self.assertEqual(c_no_sel.taps, [])
+
+        # 2. Set-of-Mark renders valid annotated @2x PNG and selects candidate #2 cleanly.
+        seen_pngs: List[bytes] = []
+        seen_indices: List[List[int]] = []
+
+        def pick_second(png: bytes, candidates, _state):
+            seen_pngs.append(png)
+            seen_indices.append([c.index for c in candidates])
+            return 2
+
+        c_som = FakeICtrlClient(
+            device_info=dev_info,
+            screen_states=[two_candidates_state, {"settle": {"stable": True}}],
+            screenshot_bytes=_make_solid_png(780, 1688),
+        )
+        budget = VisualTapBudget(max_taps=1)
+        res_state = dismiss_interruptions(
+            c_som,
+            two_candidates_state,
+            device_info=dev_info,
+            set_of_mark_selector=pick_second,
+            visual_budget=budget,
+        )
+        self.assertTrue(res_state["settle"]["stable"])
+        self.assertEqual(seen_indices, [[1, 2]])
+        self.assertEqual(c_som.taps, [{"ref": "bottom-center-x"}])
+        self.assertEqual(budget.used, 1)
+        w, h, ch, px = decode_png_rgb_rgba(seen_pngs[0])
+        self.assertEqual((w, h, ch), (780, 1688, 3))
+        self.assertIn(bytes((220, 38, 38)), bytes(px))
+
+        # 3. Exhausted visual tap budget (<=1 per run) immediately fails closed on a 2nd overlay.
+        c_budget = FakeICtrlClient(device_info=dev_info, screen_states=[{"settle": {"stable": True}}])
+        with self.assertRaises(CollectorBlockedError) as ctx_budget:
+            dismiss_interruptions(
+                c_budget,
+                two_candidates_state,
+                device_info=dev_info,
+                set_of_mark_selector=pick_second,
+                visual_budget=budget,
+            )
+        self.assertEqual(ctx_budget.exception.reason, "visual_tap_budget_exhausted")
+        self.assertEqual(c_budget.taps, [])
+        self.assertEqual(c_budget.screenshots_taken, 0)
+
+        # 4. Pre-tap auto-dismissed race (countdown ad vanished during VLM latency) -> 0 taps!
+        c_race = FakeICtrlClient(
+            device_info=dev_info,
+            screen_states=[{"settle": {"stable": True}}],
+        )
+        race_budget = VisualTapBudget(max_taps=1)
+        race_final = dismiss_interruptions(
+            c_race,
+            two_candidates_state,
+            device_info=dev_info,
+            set_of_mark_selector=pick_second,
+            visual_budget=race_budget,
+        )
+        self.assertTrue(race_final["settle"]["stable"])
+        self.assertEqual(c_race.taps, [])
+        self.assertEqual(race_budget.used, 0)
+
+        # 5. Pre-tap frame shift > 2pt aborts tap cleanly!
+        shifted_state = {
+            "covering_layer": True,
+            "overlay_frame": {"x": 30, "y": 140, "width": 330, "height": 440},
+            "elements": [
+                {"role": "button", "label": "立即开通", "ref": "claim-btn", "frame": {"x": 115, "y": 460, "width": 160, "height": 44}},
+                {"role": "button", "label": "", "ref": "top-right-x", "frame": {"x": 324, "y": 152, "width": 30, "height": 30}},
+                {"role": "button", "label": "", "ref": "bottom-center-x", "frame": {"x": 180, "y": 620, "width": 30, "height": 30}},
+            ],
+        }
+        c_shift = FakeICtrlClient(device_info=dev_info, screen_states=[shifted_state])
+        with self.assertRaises(CollectorBlockedError) as ctx_shift:
+            dismiss_interruptions(
+                c_shift,
+                two_candidates_state,
+                device_info=dev_info,
+                set_of_mark_selector=pick_second,
+            )
+        self.assertEqual(ctx_shift.exception.reason, "overlay_shifted")
+        self.assertEqual(c_shift.taps, [])
+
+        # 6. Selector returning bool True or out-of-range index fails closed; corrupt CRC & aspect-mismatch PNG fail closed.
+        for bad_choice in (True, 0, 99, "1"):
+            c_bad = FakeICtrlClient(device_info=dev_info, screen_states=[two_candidates_state])
+            with self.assertRaises(CollectorBlockedError) as ctx_bad:
+                dismiss_interruptions(
+                    c_bad,
+                    two_candidates_state,
+                    device_info=dev_info,
+                    set_of_mark_selector=lambda _p, _c, _s, ch=bad_choice: ch,  # type: ignore[misc]
+                )
+            self.assertEqual(ctx_bad.exception.reason, "invalid_selector_choice")
+            self.assertEqual(c_bad.taps, [])
+
+        valid_png = bytearray(_make_solid_png(780, 1688))
+        valid_png[20] ^= 0xFF  # Corrupt IHDR bytes without updating CRC
+        with self.assertRaises(CollectorBlockedError) as ctx_crc:
+            decode_png_rgb_rgba(bytes(valid_png))
+        self.assertEqual(ctx_crc.exception.reason, "invalid_screenshot")
+
+        c_bad_png = FakeICtrlClient(
+            device_info=dev_info,
+            screen_states=[two_candidates_state],
+            screenshot_bytes=_make_solid_png(400, 400),
+        )
+        with self.assertRaises(CollectorBlockedError) as ctx_png:
+            dismiss_interruptions(
+                c_bad_png,
+                two_candidates_state,
+                device_info=dev_info,
+                set_of_mark_selector=pick_second,
+            )
+        self.assertEqual(ctx_png.exception.reason, "invalid_screenshot")
+        self.assertEqual(c_bad_png.taps, [])
 
     def test_default_navigation_for_wechat_with_fallback_and_alipay_captures_wallet_balance(self) -> None:
         # WeChat using fallback "支付" when "服务" is absent, capturing wallet balance on "钱包".

@@ -22,19 +22,9 @@ private func runCLI() -> Int32 {
         writeLine(CLIAction.usageText, to: .standardOutput)
         return 0
     case let .append(options):
-        let inputData: Data
-        do {
-            if let inputPath = options.inputPath {
-                inputData = try Data(contentsOf: URL(fileURLWithPath: inputPath))
-            } else {
-                inputData = try FileHandle.standardInput.readToEnd() ?? Data()
-            }
-        } catch {
-            let ioErr = EventAppenderError.ioError("Failed to read input: \(error.localizedDescription)")
-            writeLine(ioErr.jsonString(), to: .standardError)
-            return ioErr.exitCode
+        guard let inputData = readInputData(options.inputPath) else {
+            return EventAppenderError.ioError("").exitCode
         }
-
         let appender = EventAppender()
         do {
             let result = try appender.append(
@@ -52,6 +42,41 @@ private func runCLI() -> Int32 {
             writeLine(unexpected.jsonString(), to: .standardError)
             return unexpected.exitCode
         }
+    case let .writeStatus(options):
+        guard let inputData = readInputData(options.inputPath) else {
+            return EventAppenderError.ioError("").exitCode
+        }
+        let appender = EventAppender()
+        do {
+            let result = try appender.writeStatus(
+                incomingData: inputData,
+                to: options.targetPath,
+                timeoutSeconds: options.timeoutSeconds,
+                minIntervalSeconds: options.minIntervalSeconds
+            )
+            writeLine(try result.jsonString(), to: .standardOutput)
+            return 0
+        } catch let appenderError as EventAppenderError {
+            writeLine(appenderError.jsonString(), to: .standardError)
+            return appenderError.exitCode
+        } catch {
+            let unexpected = EventAppenderError.ioError(error.localizedDescription)
+            writeLine(unexpected.jsonString(), to: .standardError)
+            return unexpected.exitCode
+        }
+    }
+}
+
+private func readInputData(_ inputPath: String?) -> Data? {
+    do {
+        if let inputPath {
+            return try Data(contentsOf: URL(fileURLWithPath: inputPath))
+        }
+        return try FileHandle.standardInput.readToEnd() ?? Data()
+    } catch {
+        let ioErr = EventAppenderError.ioError("Failed to read input: \(error.localizedDescription)")
+        writeLine(ioErr.jsonString(), to: .standardError)
+        return nil
     }
 }
 

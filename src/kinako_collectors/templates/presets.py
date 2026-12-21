@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from xml.sax.saxutils import escape
 
 from kinako_collectors.collectors.csv_bridge import CSV_PRESETS
+
+_LAUNCHD_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 SMS_RULE_PRESETS: Dict[str, Dict[str, Any]] = {
     "cn_card_generic": {
@@ -80,6 +83,9 @@ def render_launchd_plist(
     """Renders a macOS launchd LaunchAgent `.plist` XML document."""
     if interval_seconds < 60:
         raise ValueError("interval_seconds must be at least 60.")
+    clean_label = (label or "").strip()
+    if not clean_label or ".." in clean_label or "/" in clean_label or "\\" in clean_label or not _LAUNCHD_LABEL_RE.match(clean_label):
+        raise ValueError(f"Invalid launchd label: {label!r}")
 
     args = [executable, "run", "--config", config_path]
     if collector_name:
@@ -104,7 +110,7 @@ def render_launchd_plist(
         '<plist version="1.0">\n'
         "<dict>\n"
         "    <key>Label</key>\n"
-        f"    <string>{escape(label)}</string>\n"
+        f"    <string>{escape(clean_label)}</string>\n"
         "    <key>ProgramArguments</key>\n"
         "    <array>\n"
         f"{args_xml}\n"

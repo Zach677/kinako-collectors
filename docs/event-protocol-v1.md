@@ -134,3 +134,27 @@ Each collector owns exactly one append-only file under `events/`:
 ```
 
 UTF-8 encoded, sorted keys, unescaped slashes, trailing ASCII LF (`\n`).
+
+## 7. Transport-Aware Collector Health Status
+
+Collectors report execution health without polluting Git ledger history or triggering foreground iCloud report reloads.
+
+### 7.1 Status JSON Schema
+
+| Field | Type | Rule |
+|-------|------|------|
+| `schema_version` | integer | Always exact integer `1`. |
+| `collector` | string | Collector identifier matching `^[a-z0-9][a-z0-9_-]*$`. |
+| `status` | string | `"ok"`, `"blocked"`, or `"error"`. |
+| `updated_at` | string | Canonical UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` used for deterministic LWW resolution. |
+| `events_appended` | integer | Non-negative count of newly appended events from the run (default `0`). |
+| `last_success_at` | string (optional) | Canonical UTC timestamp of the latest `"ok"` run. |
+| `last_event_at` | string (optional) | Canonical UTC timestamp of the latest run that delivered `events_appended > 0` (preserved even if post-delivery watermark persistence fails). |
+| `error_code` | string (optional) | Short machine-readable code (`<= 128` chars) when `status` is `"blocked"` or `"error"`. |
+| `message` | string (optional) | Credential-redacted diagnostic summary (`<= 500` chars). |
+
+### 7.2 Transport Rules
+
+- **Git mode**: Status files **must never** be committed onto Git ledger branches. Collectors persist status strictly locally under `~/Library/Application Support/Kinako/CollectorStatus/<collector>.json` (or configured `status_dir`), emit a macOS notification on `"blocked"` / `"error"`, and let mobile clients derive last-ingested timestamps from `events/<collector>.jsonl` `ingested_at`.
+- **iCloud mode**: Collectors write `events/_status/<collector>.json` only on first write, state/`error_code` transitions, runs with `events_appended > 0`, or when `>= 6 hours` elapsed since the previous `updated_at`. Writes route exclusively through `kinako-event-append --write-status` (`NSFileCoordinator` with `options: []`, `lstat`/`O_NOFOLLOW`, Form A/B `.icloud` fail-closed checks, and `updated_at` LWW resolution). Mobile clients exclude `events/_status/` from foreground workspace monitors and lazy-read it in the Automation & Rules hub.
+- **Local folder mode**: Applies the same coarse throttle and monotonic `updated_at` LWW checks to `<events_dir>/_status/<collector>.json` via `flock`, `O_NOFOLLOW`, and atomic `os.replace`.
