@@ -12,6 +12,7 @@ from kinako_collectors.collectors.ictrl_client import (
     ICtrlTransportError,
     SubprocessICtrlClient,
     check_blocked as _check_blocked,
+    ensure_runner_ready,
 )
 from kinako_collectors.collectors.ictrl_parser import (
     EMPTY_BILL_MARKERS,
@@ -19,6 +20,11 @@ from kinako_collectors.collectors.ictrl_parser import (
     extract_wallet_snapshots_from_state,
     parse_alipay_collection,
     parse_wechat_collection,
+)
+from kinako_collectors.collectors.ictrl_navigation import (
+    collect_ocr_pages,
+    navigate_to_bills,
+    wait_until_settled as _wait_until_settled_impl,
 )
 from kinako_collectors.collectors.ictrl_pretap import (
     verify_candidate_before_tap,
@@ -48,13 +54,13 @@ DEFAULT_MAX_DISMISS_ROUNDS = 3
 
 WECHAT_NAVIGATION_STEPS: Tuple[Tuple[str, ...], ...] = (
     ("我",),
-    ("服务", "支付"),
+    ("支付与服务", "服务", "支付"),
     ("钱包",),
     ("账单",),
 )
 ALIPAY_NAVIGATION_STEPS: Tuple[Tuple[str, ...], ...] = (
     ("我的",),
-    ("账单",),
+    ("账单, ", "账单"),
 )
 _WALLET_CAPTURE_STEPS: Dict[str, Tuple[str, str]] = {
     "wechat": ("钱包", "wechat-wallet"),
@@ -94,11 +100,14 @@ def _matches_criteria(
     *,
     expected_label: Optional[str],
     safe_dismiss_only: bool,
+    allow_prefix: bool = False,
 ) -> bool:
     if safe_dismiss_only:
         return is_safe_dismiss_label(label)
     if expected_label is not None:
-        return label.strip().lower() == expected_label.strip().lower()
+        cleaned = label.strip().lower()
+        target = expected_label.strip().lower()
+        return cleaned.startswith(target) if allow_prefix else cleaned == target
     return bool(label.strip())
 
 
@@ -108,6 +117,7 @@ def _resolve_find_element_item(
     expected_label: Optional[str],
     safe_dismiss_only: bool = False,
     require_ref: bool = False,
+    allow_prefix: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Resolves one unambiguous, visible element dictionary from a `find_element` response."""
     _check_blocked(res)
@@ -130,6 +140,7 @@ def _resolve_find_element_item(
                 elem_label,
                 expected_label=expected_label,
                 safe_dismiss_only=safe_dismiss_only,
+                allow_prefix=allow_prefix,
             ):
                 continue
             if _extract_target(elem, require_ref=require_ref) is not None:
@@ -150,6 +161,7 @@ def _resolve_find_element_item(
         effective_label,
         expected_label=expected_label,
         safe_dismiss_only=safe_dismiss_only,
+        allow_prefix=allow_prefix,
     ):
         return None
 
@@ -175,6 +187,7 @@ def _resolve_find_element_item(
                 alt_label,
                 expected_label=expected_label,
                 safe_dismiss_only=safe_dismiss_only,
+                allow_prefix=allow_prefix,
             ):
                 return None
 
@@ -187,6 +200,7 @@ def _resolve_find_element_target(
     expected_label: Optional[str],
     safe_dismiss_only: bool = False,
     require_ref: bool = False,
+    allow_prefix: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Resolves one unambiguous, visible tap target from a `find_element` response."""
     item = _resolve_find_element_item(
@@ -194,6 +208,7 @@ def _resolve_find_element_target(
         expected_label=expected_label,
         safe_dismiss_only=safe_dismiss_only,
         require_ref=require_ref,
+        allow_prefix=allow_prefix,
     )
     return _extract_target(item, require_ref=require_ref) if item is not None else None
 
@@ -473,27 +488,13 @@ def wait_until_settled(
     visual_budget: Optional[VisualTapBudget] = None,
 ) -> Dict[str, Any]:
     """Polls `page_source()` until `settle.stable` is True without blind sleeps."""
-    last_state: Dict[str, Any] = {}
-    for _ in range(max_polls):
-        state = client.page_source(visible_only=True, max_children=50)
-        _check_blocked(state)
-        state = dismiss_interruptions(
-            client,
-            state,
-            device_info=device_info,
-            set_of_mark_selector=set_of_mark_selector,
-            visual_budget=visual_budget,
-        )
-        _check_blocked(state)
-        last_state = state
-        settle = state.get("settle")
-        if isinstance(settle, dict) and settle.get("stable") is True:
-            return state
-        if settle is None and state.get("loading") is not True:
-            return state
-    raise CollectorBlockedError(
-        "ui_not_settled",
-        f"Screen did not settle within {max_polls} polls: {last_state.get('settle')}",
+    return _wait_until_settled_impl(
+        client,
+        dismiss_fn=dismiss_interruptions,
+        max_polls=max_polls,
+        device_info=device_info,
+        set_of_mark_selector=set_of_mark_selector,
+        visual_budget=visual_budget,
     )
 
 
@@ -512,6 +513,11 @@ class ICtrlPhoneCollector:
         set_of_mark_selector: Optional[SetOfMarkSelector] = None,
         max_visual_taps: int = 1,
         reference_dt: Optional[datetime] = None,
+        runner_device_udid: Optional[str] = None,
+        runner_bundle_id: Optional[str] = None,
+        stop_server_after_run: bool = False,
+        collect_source: Optional[str] = None,
+        auth_wait_seconds: float = 0.0,
     ) -> None:
         self.collector_name = validate_collector_name(collector_name)
         self.client = client
@@ -524,9 +530,18 @@ class ICtrlPhoneCollector:
             raise ValueError("max_visual_taps must be exact integer 0 or 1 (hard cap <= 1 per run)")
         self.max_visual_taps = max_visual_taps
         self.reference_dt = reference_dt
+        self.runner_device_udid = (runner_device_udid or "").strip() or None
+        self.runner_bundle_id = (runner_bundle_id or "").strip() or None
+        self.stop_server_after_run = bool(stop_server_after_run)
+        self.collect_source = (collect_source or "").strip() or None
+        self.auth_wait_seconds = max(0.0, float(auth_wait_seconds))
 
     def preflight(self) -> Dict[str, Any]:
-        info = self.client.device_info()
+        info = ensure_runner_ready(
+            self.client,
+            runner_device_udid=self.runner_device_udid,
+            runner_bundle_id=self.runner_bundle_id,
+        )
         _check_blocked(info)
         system = info.get("system")
         if not isinstance(system, dict) or system.get("screen_locked") is not False:
@@ -535,112 +550,85 @@ class ICtrlPhoneCollector:
             )
         return info
 
-    def _navigate_to_bills(
-        self,
-        app: str,
-        steps: Sequence[Tuple[str, ...]],
-        *,
-        device_info: Dict[str, Any],
-        visual_budget: VisualTapBudget,
-    ) -> List[CapturedEvent]:
-        wallet_events: List[CapturedEvent] = []
-        wallet_capture = _WALLET_CAPTURE_STEPS.get(app)
-
-        for step_labels in steps:
-            chosen_target: Optional[Dict[str, Any]] = None
-            chosen_label = ""
-            for label in step_labels:
-                res = self.client.find_element(element_id=label, match="exact")
-                _check_blocked(res)
-                target = _resolve_find_element_target(
-                    res,
-                    expected_label=label,
-                    safe_dismiss_only=False,
-                    require_ref=True,
-                )
-                if target is not None:
-                    chosen_target = target
-                    chosen_label = label
-                    break
-
-            if chosen_target is None:
-                raise CollectorBlockedError(
-                    "navigation_failed",
-                    f"Could not find unambiguous visible navigation element {step_labels} in {app}.",
-                )
-
-            _tap_target(self.client, chosen_target)
-            settled_state = wait_until_settled(
-                self.client,
-                max_polls=self.max_settle_polls,
-                device_info=device_info,
-                set_of_mark_selector=self.set_of_mark_selector,
-                visual_budget=visual_budget,
-            )
-            if wallet_capture is not None and chosen_label == wallet_capture[0]:
-                wallet_events.extend(
-                    extract_wallet_snapshots_from_state(
-                        settled_state,
-                        default_wallet_channel=wallet_capture[1],
-                        collector_name=self.collector_name,
-                        reference_dt=self.reference_dt,
-                    )
-                )
-
-        return wallet_events
-
     def collect(self) -> List[CapturedEvent]:
         device_info = self.preflight()
         visual_budget = VisualTapBudget(max_taps=self.max_visual_taps)
         all_events: List[CapturedEvent] = []
         seen_ids: Set[str] = set()
+        resolve_nav = lambda res, lbl, pref: _resolve_find_element_target(
+            res, expected_label=lbl, safe_dismiss_only=False, require_ref=True, allow_prefix=pref
+        )
+        try:
+            for app in self.apps:
+                if app == "wechat":
+                    bundle_id, parser, nav_steps = WECHAT_BUNDLE_ID, parse_wechat_collection, WECHAT_NAVIGATION_STEPS
+                elif app == "alipay":
+                    bundle_id, parser, nav_steps = ALIPAY_BUNDLE_ID, parse_alipay_collection, ALIPAY_NAVIGATION_STEPS
+                else:
+                    raise ValueError(f"Unsupported iCTRL app target: {app!r}")
 
-        for app in self.apps:
-            if app == "wechat":
-                bundle_id = WECHAT_BUNDLE_ID
-                parser = parse_wechat_collection
-                nav_steps = WECHAT_NAVIGATION_STEPS
-            elif app == "alipay":
-                bundle_id = ALIPAY_BUNDLE_ID
-                parser = parse_alipay_collection
-                nav_steps = ALIPAY_NAVIGATION_STEPS
-            else:
-                raise ValueError(f"Unsupported iCTRL app target: {app!r}")
-
-            launch_res = self.client.launch_app(bundle_id)
-            _check_blocked(launch_res)
-            wait_until_settled(
-                self.client,
-                max_polls=self.max_settle_polls,
-                device_info=device_info,
-                set_of_mark_selector=self.set_of_mark_selector,
-                visual_budget=visual_budget,
-            )
-
-            nav_snapshots: List[CapturedEvent] = []
-            if self.navigate:
-                nav_snapshots = self._navigate_to_bills(
-                    app,
-                    nav_steps,
+                launch_res = self.client.launch_app(bundle_id)
+                _check_blocked(launch_res)
+                last_settled = wait_until_settled(
+                    self.client,
+                    max_polls=self.max_settle_polls,
                     device_info=device_info,
+                    set_of_mark_selector=self.set_of_mark_selector,
                     visual_budget=visual_budget,
                 )
 
-            payload = self.client.collect(pages=self.pages)
-            _check_blocked(payload)
-            check_security_challenge_or_raise(payload, in_overlay=False)
-            parsed = parser(
-                payload,
-                collector_name=self.collector_name,
-                reference_dt=self.reference_dt,
-            )
-            for event in [*parsed, *nav_snapshots]:
-                if event.id in seen_ids:
-                    continue
-                seen_ids.add(event.id)
-                all_events.append(event)
+                nav_snapshots: List[CapturedEvent] = []
+                if self.navigate:
+                    nav_snapshots, last_settled = navigate_to_bills(
+                        self.client,
+                        app,
+                        nav_steps,
+                        collector_name=self.collector_name,
+                        wallet_capture=_WALLET_CAPTURE_STEPS.get(app),
+                        max_settle_polls=self.max_settle_polls,
+                        device_info=device_info,
+                        set_of_mark_selector=self.set_of_mark_selector,
+                        visual_budget=visual_budget,
+                        dismiss_fn=dismiss_interruptions,
+                        resolve_fn=resolve_nav,
+                        tap_fn=_tap_target,
+                        reference_dt=self.reference_dt,
+                        auth_wait_seconds=self.auth_wait_seconds,
+                    )
 
-        return all_events
+                channel = last_settled.get("channel") if isinstance(last_settled, dict) else None
+                prefer_ocr = (
+                    self.collect_source == "ocr"
+                    or (self.collect_source is None and app == "alipay")
+                    or (isinstance(channel, dict) and channel.get("recommended") == "ocr")
+                )
+                if prefer_ocr and hasattr(self.client, "screen_text") and hasattr(self.client, "page"):
+                    payload = collect_ocr_pages(
+                        self.client,
+                        pages=self.pages,
+                        dismiss_fn=dismiss_interruptions,
+                        device_info=device_info,
+                        set_of_mark_selector=self.set_of_mark_selector,
+                        visual_budget=visual_budget,
+                    )
+                else:
+                    src_mode = self.collect_source or ("ocr" if app == "alipay" else None)
+                    payload = (
+                        self.client.collect(pages=self.pages, source=src_mode)
+                        if src_mode
+                        else self.client.collect(pages=self.pages)
+                    )
+                _check_blocked(payload)
+                check_security_challenge_or_raise(payload, in_overlay=False)
+                parsed = parser(payload, collector_name=self.collector_name, reference_dt=self.reference_dt)
+                for event in [*parsed, *nav_snapshots]:
+                    if event.id not in seen_ids:
+                        seen_ids.add(event.id)
+                        all_events.append(event)
+            return all_events
+        finally:
+            if self.stop_server_after_run and hasattr(self.client, "stop_server"):
+                self.client.stop_server()  # type: ignore[attr-defined]
 
 
 __all__ = [

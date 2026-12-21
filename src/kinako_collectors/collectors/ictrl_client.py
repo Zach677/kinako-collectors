@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
+import time
 from typing import Any, Dict, Optional, Sequence
 
 try:
@@ -89,7 +91,7 @@ class ICtrlClient(Protocol):
     ) -> Dict[str, Any]:
         ...
 
-    def collect(self, *, pages: int = 3) -> Dict[str, Any]:
+    def collect(self, *, pages: int = 3, source: Optional[str] = None) -> Dict[str, Any]:
         ...
 
     def screenshot(self) -> Optional[bytes]:
@@ -114,10 +116,15 @@ class SubprocessICtrlClient:
         args = [*self.command, "call", method]
         if params:
             args.append(json.dumps(params, ensure_ascii=False, sort_keys=True))
+        env = dict(os.environ)
+        # Bypass local HTTP/SOCKS proxies (e.g. Surge) for local LAN/AWDL iCTRL calls.
+        env["no_proxy"] = "*"
+        env["NO_PROXY"] = "*"
         proc = subprocess.run(
             args,
             capture_output=True,
             text=True,
+            env=env,
             timeout=self.timeout_seconds,
             check=False,
         )
@@ -190,8 +197,11 @@ class SubprocessICtrlClient:
             {"visible_only": bool(visible_only), "max_children": int(max_children)},
         )
 
-    def collect(self, *, pages: int = 3) -> Dict[str, Any]:
-        return self._call("collect", {"pages": int(pages)})
+    def collect(self, *, pages: int = 3, source: Optional[str] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"pages": int(pages)}
+        if source:
+            params["source"] = str(source)
+        return self._call("collect", params)
 
     def screenshot(self) -> Optional[bytes]:
         payload = self._call("screenshot", {"format": "png", "scale": 2.0})
@@ -200,3 +210,72 @@ class SubprocessICtrlClient:
         if isinstance(b64, str) and b64:
             return base64.b64decode(b64)
         return None
+
+    def screen_text(self) -> Dict[str, Any]:
+        return self._call("screen_text", {})
+
+    def page(self, *, direction: str = "down") -> Dict[str, Any]:
+        return self._call("page", {"direction": direction})
+
+    def stop_server(self) -> None:
+        try:
+            self._call("config", {"stop_server": True})
+        except (ICtrlTransportError, subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def launch_devicectl_runner(
+    device_udid: str,
+    bundle_id: str,
+    *,
+    timeout_seconds: float = 20.0,
+) -> None:
+    """Launches an already-installed iCTRL runner on a paired iOS device via macOS `devicectl`."""
+    proc = subprocess.run(
+        [
+            "xcrun",
+            "devicectl",
+            "device",
+            "process",
+            "launch",
+            "--device",
+            device_udid,
+            bundle_id,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return
+    combined = f"{proc.stderr or ''} {proc.stdout or ''}".lower()
+    if any(tok in combined for tok in ("locked", "passcode", "unlock")):
+        raise DeviceLockedError("Device is locked; unlock the phone so devicectl can start iCTRL.")
+    raise ICtrlTransportError(f"devicectl launch failed (exit {proc.returncode})")
+
+
+def ensure_runner_ready(
+    client: ICtrlClient,
+    *,
+    runner_device_udid: Optional[str] = None,
+    runner_bundle_id: Optional[str] = None,
+    poll_attempts: int = 8,
+    poll_interval_seconds: float = 1.5,
+) -> Dict[str, Any]:
+    """Queries `device_info()`, optionally auto-launching the iCTRL runner via `devicectl` if unreachable."""
+    try:
+        return client.device_info()
+    except (ICtrlTransportError, subprocess.TimeoutExpired):
+        if not runner_device_udid or not runner_bundle_id:
+            raise
+
+    launch_devicectl_runner(runner_device_udid, runner_bundle_id)
+    last_exc: Optional[Exception] = None
+    for _ in range(max(1, poll_attempts)):
+        time.sleep(poll_interval_seconds)
+        try:
+            return client.device_info()
+        except (ICtrlTransportError, subprocess.TimeoutExpired) as exc:
+            last_exc = exc
+    raise ICtrlTransportError("iCTRL runner launched via devicectl but did not answer device_info") from last_exc

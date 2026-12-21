@@ -32,7 +32,8 @@ _STRUCTURED_WALLET_KEYS = ("wallets", "snapshots")
 _FULL_ISO_TS_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _FULL_CJK_TS_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _YEARLESS_CJK_TS_RE = re.compile(r"(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
-_YEARLESS_MD_TS_RE = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_YEARLESS_MD_TS_RE = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_OCR_MERGED_AMOUNT_RE = re.compile(r"^(?P<head>.+?)\s*(?P<amt>[+-]?\s*(?:¥|￥)?\s*[0-9,]+\.[0-9]{2})\s*$")
 _RELATIVE_DAY_TS_RE = re.compile(r"(今天|昨天)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _FULL_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
 
@@ -256,12 +257,34 @@ def _extract_text_lines(payload: Dict[str, Any], *, include_elements: bool = Fal
             chunks.extend(item for item in raw_lines if isinstance(item, str) and item.strip())
         for list_key in ("items", "ocr_items"):
             entries = mapping.get(list_key)
-            if isinstance(entries, list):
-                for entry in entries:
-                    if isinstance(entry, dict):
-                        val = entry.get("text") or entry.get("label") or entry.get("title")
-                        if isinstance(val, str) and val.strip():
-                            chunks.append(val)
+            if not isinstance(entries, list):
+                continue
+            ordered = entries
+            if list_key == "ocr_items" and all(isinstance(e, dict) for e in entries):
+                ordered = sorted(
+                    entries,
+                    key=lambda e: (
+                        round(float(e.get("center_y", e.get("y", 0.0))) / 14.0),
+                        float(e.get("center_x", e.get("x", 0.0))),
+                    ),
+                )
+            for entry in ordered:
+                if not isinstance(entry, dict):
+                    continue
+                val = entry.get("text") or entry.get("label") or entry.get("title")
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                cleaned_val = val.strip()
+                if list_key == "ocr_items" and not cleaned_val.startswith(("支出", "收入")):
+                    merged = _OCR_MERGED_AMOUNT_RE.match(cleaned_val)
+                    if merged and _find_timestamp_span(cleaned_val) is None:
+                        head = merged.group("head").strip()
+                        amt = merged.group("amt").strip()
+                        if head and not _is_noise_line(head):
+                            chunks.append(head)
+                        chunks.append(amt if amt.startswith(("+", "-")) else f"-{amt}")
+                        continue
+                chunks.append(cleaned_val)
         if include_elements and isinstance(mapping.get("elements"), list):
             for elem in mapping["elements"]:
                 if isinstance(elem, dict):
@@ -436,9 +459,9 @@ def _parse_multiline_txns(
                 CapturedEvent(
                     channel=default_channel, kind="txn", time=block["time"], amount=block["amount"],
                     currency=block.get("currency", "CNY"), direction=block.get("direction", "out"),
-                    merchant=block.get("merchant", ""), payment_method=block.get("payment_method", ""),
-                    status=block.get("status", "success"), trade_no=block.get("trade_no", ""),
-                    source_file=source_file,
+                    merchant=block.get("merchant", ""), narration=block.get("narration", ""),
+                    payment_method=block.get("payment_method", ""), status=block.get("status", "success"),
+                    trade_no=block.get("trade_no", ""), source_file=source_file,
                 )
             )
         block = {}
@@ -491,7 +514,11 @@ def _parse_multiline_txns(
         else:
             if block.get("time") and block.get("amount"):
                 _flush()
-            block["merchant"] = clean_preserving_quotes(line)
+            text_val = clean_preserving_quotes(line)
+            if not block.get("merchant"):
+                block["merchant"] = text_val
+            elif not block.get("narration"):
+                block["narration"] = text_val
 
     _flush()
     return events
@@ -543,14 +570,11 @@ def _parse_structured_section(
                 continue
             raw_balance = card.get("balance_after")
             if raw_balance is None:
-                raw_balance = card.get("balance")
-            if raw_balance is None:
-                raw_balance = card.get("amount")
+                raw_balance = card.get("balance") if card.get("balance") is not None else card.get("amount")
             if raw_balance is None:
                 continue
             balance = parse_amount(str(raw_balance), allow_negative=True)
-            raw_time = str(card.get("time") or reference_dt.strftime("%Y-%m-%dT%H:%M:%S"))
-            timestamp = _normalize_bill_time(raw_time, reference_dt)
+            timestamp = _normalize_bill_time(str(card.get("time") or reference_dt.strftime("%Y-%m-%dT%H:%M:%S")), reference_dt)
             channel = clean(str(card.get("channel") or default_wallet_channel)) or default_wallet_channel
             currency = clean(str(card.get("currency") or "CNY")).upper() or "CNY"
             events.append(_make_snapshot(channel, timestamp, balance, currency, source_file))
@@ -560,12 +584,7 @@ def _parse_structured_section(
 
 def _dedupe_events(events: Sequence[CapturedEvent]) -> List[CapturedEvent]:
     seen: Set[str] = set()
-    unique: List[CapturedEvent] = []
-    for event in events:
-        if event.id not in seen:
-            seen.add(event.id)
-            unique.append(event)
-    return unique
+    return [ev for ev in events if not (ev.id in seen or seen.add(ev.id))]  # type: ignore[func-returns-value]
 
 
 def extract_wallet_snapshots_from_state(

@@ -104,7 +104,7 @@ class FakeICtrlClient:
             return {"settle": {"stable": True}}
         return self._states.pop(0)
 
-    def collect(self, *, pages: int = 3) -> Dict[str, Any]:
+    def collect(self, *, pages: int = 3, source: Optional[str] = None) -> Dict[str, Any]:
         self.collect_calls += 1
         if not self._collections:
             return {}
@@ -1077,6 +1077,67 @@ print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": result}}))
             self.assertEqual(len(txns), 2)
             self.assertEqual((txns[0].merchant, txns[0].amount, txns[0].time), ("Harbor Tea", "38.50", "2026-04-15T14:30:00"))
             self.assertEqual((txns[1].merchant, txns[1].amount, txns[1].time), ("Cedar Books", "12.00", "2026-04-15T09:15:00"))
+
+    def test_ocr_paging_alipay_prefix_nav_no_proxy_and_stop_server_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "fake_alipay_ocr.py"
+            helper.write_text(
+                """import json, os, sys
+assert os.environ.get("no_proxy") == "*"
+method = sys.argv[2]
+params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+if method == "device_info":
+    res = {"point_width": 440.0, "point_height": 956.0, "system": {"screen_locked": False}}
+elif method == "find_element":
+    eid = params.get("element_id")
+    if eid == "我的":
+        res = {"exists": True, "ref": "r-mine", "label": "我的", "visibility": "in_view"}
+    elif eid == "账单, " and params.get("match") == "contains":
+        res = {"exists": True, "ref": "r-bills", "label": "账单, Harbor Tea¥12.00", "visibility": "in_view"}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "not found"}}))
+        sys.exit(0)
+elif method == "page_source":
+    res = {"channel": {"recommended": "ocr"}, "loading": False}
+elif method == "screen_text":
+    res = {"items": [
+        {"label": "Harbor Tea -18.50", "center_x": 200, "center_y": 300},
+        {"label": "Dining", "center_x": 100, "center_y": 330},
+        {"label": "04-1514:30", "center_x": 100, "center_y": 360},
+    ]}
+elif method == "page":
+    res = {"moved": False, "at_end": True}
+elif method == "config" and params.get("stop_server") is True:
+    res = {"stopped": True}
+else:
+    res = {"ok": True}
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": res}))
+""",
+                encoding="utf-8",
+            )
+            client = SubprocessICtrlClient([sys.executable, str(helper)])
+            stop_called: List[bool] = []
+            orig_stop = client.stop_server
+
+            def track_stop() -> None:
+                stop_called.append(True)
+                orig_stop()
+
+            client.stop_server = track_stop  # type: ignore[method-assign]
+            events = ICtrlPhoneCollector(
+                collector_name="mac-ictrl",
+                client=client,
+                apps=("alipay",),
+                pages=2,
+                stop_server_after_run=True,
+                reference_dt=datetime(2026, 4, 15, 18, 0, 0),
+            ).collect()
+            self.assertEqual(stop_called, [True])
+            self.assertEqual(len(events), 1)
+            self.assertEqual(
+                (events[0].merchant, events[0].narration, events[0].amount, events[0].time),
+                ("Harbor Tea", "Dining", "18.50", "2026-04-15T14:30:00"),
+            )
 
 
 if __name__ == "__main__":
