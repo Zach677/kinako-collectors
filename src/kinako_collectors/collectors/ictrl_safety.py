@@ -215,6 +215,7 @@ def extract_screen_bounds(
     for root in (state, device_info):
         if not isinstance(root, dict):
             continue
+        sources.append(root)
         for key in ("screen", "viewport", "window", "screen_size", "bounds"):
             sub = root.get(key)
             if isinstance(sub, dict):
@@ -228,8 +229,16 @@ def extract_screen_bounds(
                     sources.append(sub)
 
     for src in sources:
-        w = _finite_float(src.get("width") if "width" in src else src.get("screen_width"))
-        h = _finite_float(src.get("height") if "height" in src else src.get("screen_height"))
+        w = _finite_float(
+            src.get("point_width")
+            if "point_width" in src
+            else (src.get("width") if "width" in src else src.get("screen_width"))
+        )
+        h = _finite_float(
+            src.get("point_height")
+            if "point_height" in src
+            else (src.get("height") if "height" in src else src.get("screen_height"))
+        )
         if w is not None and h is not None and w > 0.0 and h > 0.0:
             return w, h
     return None
@@ -311,29 +320,35 @@ def find_visible_node_by_ref(state: Any, ref: str) -> Optional[Dict[str, Any]]:
 
 
 def _collect_page_texts(state: Dict[str, Any]) -> List[str]:
-    """Extracts visible raw text from top-level fields and `pages` (skipping structured txn rows)."""
+    """Extracts visible raw text from top-level fields, iCTRL `source`/`items`/`ocr_items`, and `pages`."""
     texts: List[str] = []
-    for key in ("title", "text", "label", "ocr_text", "alert_text"):
-        val = state.get(key)
-        if isinstance(val, str) and val.strip():
-            texts.append(val)
-    lines = state.get("lines")
-    if isinstance(lines, list):
-        texts.extend(line for line in lines if isinstance(line, str) and line.strip())
 
+    def _collect_from_mapping(mapping: Dict[str, Any]) -> None:
+        for key in ("title", "text", "label", "ocr_text", "alert_text", "source"):
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                texts.append(val)
+        lines = mapping.get("lines")
+        if isinstance(lines, list):
+            texts.extend(line for line in lines if isinstance(line, str) and line.strip())
+        for list_key in ("items", "ocr_items"):
+            entries = mapping.get(list_key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        for field in ("text", "label", "title"):
+                            val = entry.get(field)
+                            if isinstance(val, str) and val.strip():
+                                texts.append(val)
+
+    _collect_from_mapping(state)
     pages = state.get("pages")
     if isinstance(pages, list):
         for page in pages:
             if isinstance(page, str) and page.strip():
                 texts.append(page)
             elif isinstance(page, dict):
-                for key in ("title", "text", "label", "ocr_text", "alert_text"):
-                    val = page.get(key)
-                    if isinstance(val, str) and val.strip():
-                        texts.append(val)
-                p_lines = page.get("lines")
-                if isinstance(p_lines, list):
-                    texts.extend(line for line in p_lines if isinstance(line, str) and line.strip())
+                _collect_from_mapping(page)
     return texts
 
 

@@ -358,6 +358,37 @@ class BankSMSTests(unittest.TestCase):
         )
         self.assertIsNotNone(event)
         assert event is not None
+
+        # Dynamic {card_tail} channel interpolation & date-only SMS using receive clock.
+        dyn_rule = BankSMSRule(
+            name="maple-date-only",
+            channel="bank-maple-{card_tail}",
+            currency="CNY",
+            body_regex=(
+                r"账户(?P<card_tail>\d{4})[,，]于(?P<month>\d{1,2})月(?P<day>\d{1,2})日"
+                r"(?P<direction>消费|支出|收入)(?P<amount>[0-9,]+(?:\.[0-9]+)?)元"
+                r"[,，]交易后余额(?P<balance_after>-?[0-9,]+(?:\.[0-9]+)?)"
+            ),
+        )
+        dyn_collector = BankSMSCollector(
+            collector_name="mac-chatdb",
+            chat_db_path=Path("unused.db"),
+            rules=[dyn_rule],
+            tz=timezone.utc,
+        )
+        dyn_event = dyn_collector.parse_message(
+            ChatMessage(
+                rowid=100,
+                date_raw=raw_ts,
+                sender="MapleBank",
+                body="您的账户4321，于4月15日消费18.50元，交易后余额300.00。",
+            )
+        )
+        self.assertIsNotNone(dyn_event)
+        assert dyn_event is not None
+        self.assertEqual(dyn_event.channel, "bank-maple-4321")
+        self.assertEqual(dyn_event.time, "2026-04-15T14:30:00")
+        self.assertEqual((dyn_event.amount, dyn_event.balance_after), ("18.50", "300.00"))
         self.assertEqual((event.amount, event.currency), ("8.50", "USD"))
 
 

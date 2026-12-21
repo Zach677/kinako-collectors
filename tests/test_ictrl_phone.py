@@ -1033,6 +1033,51 @@ else:
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0].id, "wechat:WX-SUB-1")
 
+    def test_real_ictrl_jsonrpc_envelope_items_source_tree_and_png_format_params(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "fake_jsonrpc_ictrl.py"
+            png_b64 = __import__("base64").b64encode(_make_solid_png(780, 1688)).decode("ascii")
+            helper.write_text(
+                f"""import json, sys
+assert sys.argv[1] == "call"
+method = sys.argv[2]
+params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {{}}
+if method == "device_info":
+    result = {{"point_width": 390.0, "point_height": 844.0, "system": {{"screen_locked": False}}}}
+elif method == "page_source":
+    result = {{"source": "StaticText, label: '钱包', {{{{10, 100}}, {{80, 24}}}}\\nStaticText, label: '零钱 ¥420.80', {{{{10, 140}}, {{120, 24}}}}"}}
+elif method == "collect":
+    result = {{"items": [
+        {{"text": "Harbor Tea,4月15日14点30分,支出38.50元", "type": "StaticText", "x": 16, "y": 200, "width": 350, "height": 44, "screen": 0}},
+        {{"text": "Cedar Books\\n今天09:15\\n支出12.00元\\n交易成功", "type": "StaticText", "x": 16, "y": 260, "width": 350, "height": 44, "screen": 0}},
+    ], "new_count": 2, "screens_read": 1, "at_end": True}}
+elif method == "screenshot":
+    assert params.get("format") == "png"
+    result = {{"data": "{png_b64}", "format": "png", "pixel_width": 780, "pixel_height": 1688, "point_width": 390, "point_height": 844, "scale": 2}}
+else:
+    result = {{"ok": True}}
+print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": result}}))
+""",
+                encoding="utf-8",
+            )
+            client = SubprocessICtrlClient([sys.executable, str(helper)])
+            shot = client.screenshot()
+            self.assertIsNotNone(shot)
+            assert shot is not None
+            self.assertTrue(shot.startswith(b"\x89PNG\r\n\x1a\n"))
+
+            events = ICtrlPhoneCollector(
+                collector_name="mac-ictrl",
+                client=client,
+                apps=("wechat",),
+                navigate=False,
+                reference_dt=datetime(2026, 4, 15, 18, 0, 0),
+            ).collect()
+            txns = [e for e in events if e.kind == "txn"]
+            self.assertEqual(len(txns), 2)
+            self.assertEqual((txns[0].merchant, txns[0].amount, txns[0].time), ("Harbor Tea", "38.50", "2026-04-15T14:30:00"))
+            self.assertEqual((txns[1].merchant, txns[1].amount, txns[1].time), ("Cedar Books", "12.00", "2026-04-15T09:15:00"))
+
 
 if __name__ == "__main__":
     unittest.main()

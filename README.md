@@ -31,10 +31,11 @@ Standalone, MIT-licensed external event collectors for [Kinako Event Protocol v1
 
 ## Quick Start
 
-1. Install the Python package in editable mode (or run with `PYTHONPATH=src`):
+1. Install the CLI with `uv` (recommended) or editable `pip`:
 
 ```bash
-python3 -m pip install -e . --no-build-isolation
+uv tool install --editable .
+# or: python3 -m pip install -e . --no-build-isolation
 ```
 
 2. Run zero-hand-edit guided setup (auto-detects `iCloud Drive/Kinako`, probes `chat.db` Full Disk Access and `ictrl`, builds `kinako-event-append`, tests sample SMS rules live, and optionally installs `launchd`):

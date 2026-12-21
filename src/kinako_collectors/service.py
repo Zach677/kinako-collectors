@@ -163,7 +163,8 @@ def install_service(
     if not exec_path:
         raise RuntimeError(
             "`kinako-collect` executable not found on PATH; install with "
-            "`python3 -m pip install -e . --no-build-isolation` or pass `--executable <path>`."
+            "`uv tool install --editable .` (or `python3 -m pip install -e . --no-build-isolation`) "
+            "or pass `--executable <path>`."
         )
 
     default_out, default_err = default_log_paths()

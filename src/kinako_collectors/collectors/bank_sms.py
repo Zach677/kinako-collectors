@@ -228,9 +228,14 @@ def _extract_rule_timestamp(
     if groups.get("month") and groups.get("day"):
         month = int(groups["month"])
         day = int(groups["day"])
-        hour = int(groups.get("hour") or 0)
-        minute = int(groups.get("minute") or 0)
-        second = int(groups.get("second") or 0)
+        if groups.get("hour") is not None and groups.get("minute") is not None:
+            hour = int(groups["hour"])
+            minute = int(groups["minute"])
+            second = int(groups.get("second") or 0)
+        elif (month, day) == (reference_dt.month, reference_dt.day):
+            hour, minute, second = reference_dt.hour, reference_dt.minute, reference_dt.second
+        else:
+            hour, minute, second = 23, 59, 59
         if groups.get("year"):
             return datetime(int(groups["year"]), month, day, hour, minute, second).strftime(
                 "%Y-%m-%dT%H:%M:%S"
@@ -475,10 +480,15 @@ class BankSMSCollector:
                 else None
             )
 
+            card_tail = clean(groups.get("card_tail"))
+            resolved_channel = validate_collector_name(
+                rule.channel.format(card_tail=card_tail) if "{card_tail}" in rule.channel else rule.channel
+            )
+
             trade_no = clean(groups.get("trade_no"))
             if not trade_no and balance_after is not None:
                 trade_no = make_sms_trade_no(
-                    channel=rule.channel,
+                    channel=resolved_channel,
                     time=timestamp,
                     amount=amount,
                     currency=currency,
@@ -489,11 +499,10 @@ class BankSMSCollector:
 
             payment_method = clean_preserving_quotes(groups.get("payment_method"))
             if not payment_method and rule.payment_method_template:
-                card_tail = clean(groups.get("card_tail"))
                 payment_method = clean_preserving_quotes(
                     rule.payment_method_template.format(
                         card_tail=card_tail,
-                        channel=rule.channel,
+                        channel=resolved_channel,
                     )
                 )
 
@@ -501,7 +510,7 @@ class BankSMSCollector:
             narration = clean_preserving_quotes(groups.get("narration"))
 
             return CapturedEvent(
-                channel=rule.channel,
+                channel=resolved_channel,
                 kind="txn",
                 time=timestamp,
                 amount=amount,

@@ -50,6 +50,12 @@ def _resolve_fresh_bounds_or_raise(
     return state_bounds or extract_screen_bounds(None, device_info) or initial_bounds
 
 
+def _item_frame(item: Optional[Dict[str, Any]]) -> Optional[Frame]:
+    if not isinstance(item, dict):
+        return None
+    return parse_frame(item.get("frame")) or parse_frame(item)
+
+
 def _verify_item_geometry(
     *,
     initial_frame: Optional[Frame],
@@ -179,9 +185,7 @@ def verify_springboard_before_tap(
         )
 
     initial_state_node = find_visible_node_by_ref(initial_state, sb_ref)
-    initial_frame = parse_frame(initial_sb_item.get("frame")) or (
-        parse_frame(initial_state_node.get("frame")) if initial_state_node else None
-    )
+    initial_frame = _item_frame(initial_sb_item) or _item_frame(initial_state_node)
     initial_pt = parse_point(initial_sb_item) or (
         parse_point(initial_state_node) if initial_state_node else None
     )
@@ -197,7 +201,7 @@ def verify_springboard_before_tap(
         _verify_item_geometry(
             initial_frame=initial_frame,
             initial_pt=initial_pt,
-            fresh_frame=parse_frame(fresh_state_node.get("frame")),
+            fresh_frame=_item_frame(fresh_state_node),
             fresh_pt=parse_point(fresh_state_node),
             screen_bounds=fresh_bounds,
             forbidden_frames=fresh_forbidden,
@@ -211,7 +215,7 @@ def verify_springboard_before_tap(
         fresh_ref = fresh_ref_raw.strip() if isinstance(fresh_ref_raw, str) and fresh_ref_raw.strip() else ""
         if fresh_ref != sb_ref:
             raise CollectorBlockedError("overlay_shifted", "SpringBoard target ref changed before tap.")
-        fresh_sb_frame = parse_frame(fresh_sb_item.get("frame"))
+        fresh_sb_frame = _item_frame(fresh_sb_item)
         fresh_sb_pt = parse_point(fresh_sb_item)
         if fresh_sb_frame is not None or fresh_sb_pt is not None:
             _verify_item_geometry(
@@ -375,9 +379,9 @@ def verify_tier1_before_tap(
         )
 
     verified_x, verified_y = _verify_item_geometry(
-        initial_frame=parse_frame(chosen_item.get("frame")),
+        initial_frame=_item_frame(chosen_item),
         initial_pt=parse_point(chosen_item),
-        fresh_frame=parse_frame(matched_item.get("frame")),
+        fresh_frame=_item_frame(matched_item),
         fresh_pt=parse_point(matched_item),
         screen_bounds=fresh_bounds,
         forbidden_frames=extract_forbidden_frames(fresh_state),

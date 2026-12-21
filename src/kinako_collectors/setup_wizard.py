@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -150,6 +151,8 @@ def probe_environment(
     chat_ok, chat_detail = _probe_sqlite_header(chat_db)
     swift_bin = find_swift_appender(build_if_missing=False)
     ictrl_bin = shutil.which("ictrl")
+    ictrl_py = Path.home() / ".ictrl" / "py" / "ictrl_rpc.py"
+    ictrl_default_cmd = ictrl_bin or (f"python3 {ictrl_py}" if ictrl_py.is_file() else None)
     return {
         "icloud_dir": icloud_dir,
         "icloud_exists": icloud_dir.is_dir(),
@@ -157,7 +160,7 @@ def probe_environment(
         "chat_db_path": chat_db,
         "chat_db_ok": chat_ok,
         "chat_db_detail": chat_detail,
-        "ictrl_bin": ictrl_bin,
+        "ictrl_bin": ictrl_default_cmd,
     }
 
 
@@ -265,14 +268,15 @@ def run_setup_wizard(
             validate_collector_name(cname)
             apps_raw = _prompt("Apps to collect (comma-separated: wechat,alipay)", "wechat,alipay", input_fn)
             apps = [a.strip().lower() for a in apps_raw.split(",") if a.strip()] or ["wechat", "alipay"]
-            cmd_path = _prompt("iCTRL executable", probe["ictrl_bin"] or "ictrl", input_fn)
+            cmd_raw = _prompt("iCTRL command", probe["ictrl_bin"] or "ictrl", input_fn)
+            cmd_tokens = shlex.split(cmd_raw) or ["ictrl"]
             entries.append(
                 CollectorEntry(
                     name=cname,
                     type="ictrl_phone",
                     enabled=True,
                     options={
-                        "command": [cmd_path],
+                        "command": cmd_tokens,
                         "apps": apps,
                         "pages": 3,
                     },

@@ -36,6 +36,15 @@ _YEARLESS_MD_TS_RE = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{
 _RELATIVE_DAY_TS_RE = re.compile(r"(今天|昨天)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _FULL_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
 
+_WECHAT_A11Y_ROW_RE = re.compile(
+    r"^(?P<title>.+?),(?P<month>\d{1,2})月(?P<day>\d{1,2})日(?P<hour>\d{1,2})点(?P<minute>\d{1,2})分,"
+    r"(?P<dir>支出|收入|不计收支)?(?P<amount>[0-9,]+(?:\.[0-9]+)?)\s*元$"
+)
+_SOURCE_TREE_LABEL_RE = re.compile(
+    r"(?:label|value):\s*'((?:[^'\\]|\\.)*)'"
+)
+_DIR_AMOUNT_LINE_RE = re.compile(r"^(?P<dir>支出|收入)\s*(?P<curr>¥|￥)?\s*(?P<num>[0-9,]+(?:\.[0-9]+)?)\s*元?$")
+
 _ANY_TS_PATTERNS: Tuple[re.Pattern, ...] = (
     _FULL_ISO_TS_RE,
     _FULL_CJK_TS_RE,
@@ -234,9 +243,25 @@ def _extract_text_lines(payload: Dict[str, Any], *, include_elements: bool = Fal
         raw_text = mapping.get("text")
         if isinstance(raw_text, str) and raw_text.strip():
             chunks.append(raw_text)
+        raw_source = mapping.get("source")
+        if isinstance(raw_source, str) and raw_source.strip():
+            for src_line in raw_source.splitlines():
+                labels = _SOURCE_TREE_LABEL_RE.findall(src_line)
+                for lbl in labels:
+                    unescaped = lbl.replace("\\'", "'").strip()
+                    if unescaped:
+                        chunks.append(unescaped)
         raw_lines = mapping.get("lines")
         if isinstance(raw_lines, list):
             chunks.extend(item for item in raw_lines if isinstance(item, str) and item.strip())
+        for list_key in ("items", "ocr_items"):
+            entries = mapping.get(list_key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        val = entry.get("text") or entry.get("label") or entry.get("title")
+                        if isinstance(val, str) and val.strip():
+                            chunks.append(val)
         if include_elements and isinstance(mapping.get("elements"), list):
             for elem in mapping["elements"]:
                 if isinstance(elem, dict):
@@ -259,6 +284,32 @@ def _extract_text_lines(payload: Dict[str, Any], *, include_elements: bool = Fal
 def _parse_single_line_txn(
     line: str, default_channel: str, source_file: str, reference_dt: datetime
 ) -> Optional[CapturedEvent]:
+    wx_match = _WECHAT_A11Y_ROW_RE.match(line.strip())
+    if wx_match is not None:
+        raw_dir = wx_match.group("dir") or ""
+        direction = "in" if raw_dir == "收入" else ("neutral" if raw_dir == "不计收支" else "out")
+        ts = resolve_yearless_timestamp(
+            int(wx_match.group("month")),
+            int(wx_match.group("day")),
+            int(wx_match.group("hour")),
+            int(wx_match.group("minute")),
+            0,
+            reference_dt=reference_dt,
+        )
+        if ts is None:
+            return None
+        return CapturedEvent(
+            channel=default_channel,
+            kind="txn",
+            time=ts,
+            amount=parse_amount(wx_match.group("amount"), allow_negative=False),
+            currency="CNY",
+            direction=direction,
+            merchant=clean_preserving_quotes(wx_match.group("title")),
+            status="success",
+            source_file=source_file,
+        )
+
     ts_span = _find_timestamp_span(line)
     if ts_span is None:
         return None
@@ -414,6 +465,18 @@ def _parse_multiline_txns(
                 block["amount"] = parse_amount(amt_match.group("num"), allow_negative=False)
                 block["direction"] = "out" if amt_match.group("sign") == "-" else "in"
                 block["currency"] = _infer_currency(amt_match.group("curr") or amt_match.group("curr_after"))
+            except ValueError:
+                pass
+            continue
+
+        dir_amt = _DIR_AMOUNT_LINE_RE.fullmatch(line)
+        if dir_amt:
+            if block.get("amount"):
+                _flush()
+            try:
+                block["amount"] = parse_amount(dir_amt.group("num"), allow_negative=False)
+                block["direction"] = "in" if dir_amt.group("dir") == "收入" else "out"
+                block["currency"] = _infer_currency(dir_amt.group("curr"))
             except ValueError:
                 pass
             continue

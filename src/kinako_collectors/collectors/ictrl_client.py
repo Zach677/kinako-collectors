@@ -132,6 +132,18 @@ class SubprocessICtrlClient:
             raise ICtrlTransportError(f"iCTRL {method} returned invalid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ICtrlTransportError(f"iCTRL {method} returned non-object JSON")
+        if "error" in parsed and parsed["error"] is not None:
+            err = parsed["error"]
+            err_code = err.get("code") if isinstance(err, dict) else None
+            suffix = f" (code {err_code})" if isinstance(err_code, int) else ""
+            raise ICtrlTransportError(f"iCTRL {method} RPC error{suffix}")
+        if "result" in parsed:
+            result = parsed["result"]
+            if isinstance(result, dict):
+                return result
+            if result is None:
+                return {}
+            return {"value": result}
         return parsed
 
     def device_info(self) -> Dict[str, Any]:
@@ -182,7 +194,7 @@ class SubprocessICtrlClient:
         return self._call("collect", {"pages": int(pages)})
 
     def screenshot(self) -> Optional[bytes]:
-        payload = self._call("screenshot")
+        payload = self._call("screenshot", {"format": "png", "scale": 2.0})
         check_blocked(payload)
         b64 = payload.get("png_base64") or payload.get("data")
         if isinstance(b64, str) and b64:
