@@ -123,9 +123,12 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
             raise ConfigError(
                 f"Collector {entry.name!r} option 'max_visual_taps' must be 0 or 1 (got {raw_max_vis!r})."
             )
+        nearby_id = str(opts.get("nearby_id") or "").strip() or None
         client = SubprocessICtrlClient(
             command=list(command),
             timeout_seconds=float(opts.get("timeout_seconds", 45.0)),
+            nearby_id=nearby_id,
+            scan_wait_seconds=float(opts.get("scan_wait_seconds", 3.0)),
         )
         runner_udid = str(opts.get("runner_device_udid") or "").strip() or None
         runner_bundle = str(opts.get("runner_bundle_id") or "").strip() or None

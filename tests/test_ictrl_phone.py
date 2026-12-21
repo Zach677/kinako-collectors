@@ -9,6 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from kinako_collectors.collectors.ictrl_client import (
+    ICtrlTransportError,
+    extract_command_transport,
+    parse_scan_output,
+    select_scan_endpoints,
+)
 from kinako_collectors.collectors.ictrl_phone import (
     CollectorBlockedError,
     DEFAULT_MAX_DISMISS_ROUNDS,
@@ -1138,6 +1144,83 @@ print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": res}))
                 (events[0].merchant, events[0].narration, events[0].amount, events[0].time),
                 ("Harbor Tea", "Dining", "18.50", "2026-04-15T14:30:00"),
             )
+
+    def test_scan_auto_discovery_lan_first_and_awdl_fallback(self) -> None:
+        raw_scan = (
+            "Test Phone (a1b2)            id=a1b2c3d4  LAN 10.0.0.5:8200, nearby (AWDL)  paired\n"
+            "Other Phone (e5f6)           id=e5f67890  nearby (AWDL)\n"
+        )
+        devices = parse_scan_output(raw_scan)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0]["lan_host"], "10.0.0.5:8200")
+        self.assertTrue(devices[0]["has_awdl"])
+        self.assertTrue(devices[0]["paired"])
+
+        # "auto" selects the unique paired device, preferring LAN before AWDL.
+        self.assertEqual(
+            select_scan_endpoints(devices, "auto"),
+            [["--host", "10.0.0.5:8200"], ["--nearby", "a1b2c3d4"]],
+        )
+        # Explicit prefix selects the AWDL-only device.
+        self.assertEqual(
+            select_scan_endpoints(devices, "e5f6"),
+            [["--nearby", "e5f67890"]],
+        )
+        # Multiple paired devices fail closed under "auto".
+        two_paired = [
+            {"name": "Phone A", "id": "aaaa1111", "lan_host": "10.0.0.5:8200", "has_awdl": True, "paired": True},
+            {"name": "Phone B", "id": "bbbb2222", "lan_host": "10.0.0.6:8200", "has_awdl": True, "paired": True},
+        ]
+        with self.assertRaises(ICtrlTransportError):
+            select_scan_endpoints(two_paired, "auto")
+
+        base, host, nearby = extract_command_transport(["python3", "ictrl_rpc.py", "--nearby", "a1b2c3d4"])
+        self.assertEqual((base, host, nearby), (["python3", "ictrl_rpc.py"], None, "a1b2c3d4"))
+
+        # End-to-end SubprocessICtrlClient: tries LAN first, falls back to AWDL when LAN fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "fake_scan_ictrl.py"
+            helper.write_text(
+                """import json, os, sys
+assert os.environ.get("no_proxy") == "*"
+args = sys.argv[1:]
+if args[0] == "scan":
+    print("Test Phone (a1b2)            id=a1b2c3d4  LAN 10.0.0.5:8200, nearby (AWDL)  paired")
+    sys.exit(0)
+if args[:2] == ["--host", "10.0.0.5:8200"] and args[2:4] == ["call", "device_info"]:
+    sys.exit(1)
+if args[:2] == ["--nearby", "a1b2c3d4"] and args[2:4] == ["call", "device_info"]:
+    print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"system": {"screen_locked": False}}}))
+    sys.exit(0)
+sys.exit(2)
+""",
+                encoding="utf-8",
+            )
+            client = SubprocessICtrlClient([sys.executable, str(helper)], nearby_id="auto")
+            info = client.probe_and_select_endpoint()
+            self.assertEqual(info["system"]["screen_locked"], False)
+            self.assertEqual(client.command[-2:], ["--nearby", "a1b2c3d4"])
+
+    def test_wechat_a11y_button_suffix_and_voiceover_wallet_balance(self) -> None:
+        ref = datetime(2026, 4, 15, 18, 0, 0)
+        payload = {
+            "items": [
+                {"text": "零钱, 1,234点5 6元,按钮"},
+                {"text": "零钱通, 0点00元,按钮"},
+                {"text": "Harbor Tea,4月15日14点30分,支出38.50元,按钮"},
+                {"text": "Maple Store,4月15日15点10分,收入12.00元,已全额退款,按钮"},
+            ]
+        }
+        events = parse_wechat_collection(payload, collector_name="mac-ictrl", reference_dt=ref)
+        txns = [e for e in events if e.kind == "txn"]
+        snaps = [e for e in events if e.kind == "snapshot"]
+        self.assertEqual(len(txns), 2)
+        self.assertEqual((txns[0].merchant, txns[0].amount, txns[0].direction, txns[0].status), ("Harbor Tea", "38.50", "out", "success"))
+        self.assertEqual((txns[1].merchant, txns[1].amount, txns[1].direction, txns[1].status), ("Maple Store", "12.00", "in", "refunded"))
+        self.assertEqual(
+            [(s.channel, s.balance_after) for s in snaps],
+            [("wechat-wallet", "1234.56"), ("wechat-lingqiantong", "0.00")],
+        )
 
 
 if __name__ == "__main__":

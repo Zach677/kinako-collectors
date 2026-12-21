@@ -39,7 +39,10 @@ _FULL_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)
 
 _WECHAT_A11Y_ROW_RE = re.compile(
     r"^(?P<title>.+?),(?P<month>\d{1,2})月(?P<day>\d{1,2})日(?P<hour>\d{1,2})点(?P<minute>\d{1,2})分,"
-    r"(?P<dir>支出|收入|不计收支)?(?P<amount>[0-9,]+(?:\.[0-9]+)?)\s*元$"
+    r"(?P<dir>支出|收入|不计收支)?(?P<amount>[0-9,]+(?:\.[0-9]+)?)\s*元(?:,(?P<tail>.*))?$"
+)
+_VOICEOVER_BALANCE_RE = re.compile(
+    r"^(?P<label>零钱通|零钱|余额宝|花呗|余额)\s*[,，:：]?\s*(?P<whole>[0-9,]+)点(?P<d1>\d)\s?(?P<d2>\d)元(?:[,，].*)?$"
 )
 _SOURCE_TREE_LABEL_RE = re.compile(
     r"(?:label|value):\s*'((?:[^'\\]|\\.)*)'"
@@ -312,25 +315,19 @@ def _parse_single_line_txn(
         raw_dir = wx_match.group("dir") or ""
         direction = "in" if raw_dir == "收入" else ("neutral" if raw_dir == "不计收支" else "out")
         ts = resolve_yearless_timestamp(
-            int(wx_match.group("month")),
-            int(wx_match.group("day")),
-            int(wx_match.group("hour")),
-            int(wx_match.group("minute")),
-            0,
-            reference_dt=reference_dt,
+            int(wx_match.group("month")), int(wx_match.group("day")),
+            int(wx_match.group("hour")), int(wx_match.group("minute")), 0, reference_dt=reference_dt,
         )
         if ts is None:
             return None
+        tail_parts = [p.strip() for p in (wx_match.group("tail") or "").split(",") if p.strip()]
+        status = next((parse_status(p) for p in tail_parts if _is_status_line(p)), "success")
         return CapturedEvent(
-            channel=default_channel,
-            kind="txn",
-            time=ts,
+            channel=default_channel, kind="txn", time=ts,
             amount=parse_amount(wx_match.group("amount"), allow_negative=False),
-            currency="CNY",
-            direction=direction,
+            currency="CNY", direction=direction,
             merchant=clean_preserving_quotes(wx_match.group("title")),
-            status="success",
-            source_file=source_file,
+            status=status, source_file=source_file,
         )
 
     ts_span = _find_timestamp_span(line)
@@ -399,6 +396,17 @@ def _parse_balance_lines(
 
     while index < len(lines):
         line = lines[index]
+        vo_bal = _VOICEOVER_BALANCE_RE.match(line)
+        if vo_bal:
+            wallet_channel = _wallet_channel_for_label(vo_bal.group("label"), default_wallet_channel)
+            raw_num = f"{vo_bal.group('whole')}.{vo_bal.group('d1')}{vo_bal.group('d2')}"
+            bal = _try_parse_signed_balance("", raw_num)
+            if wallet_channel and bal is not None:
+                snapshots.append(_make_snapshot(wallet_channel, ts_str, bal, "CNY", source_file))
+                consumed.add(index)
+                index += 1
+                continue
+
         single = _SINGLE_LINE_BALANCE_RE.match(line)
         if single:
             wallet_channel = _wallet_channel_for_label(single.group("label"), default_wallet_channel)
@@ -667,32 +675,20 @@ def _parse_app_collection(
 
 
 def parse_wechat_collection(
-    payload: Dict[str, Any],
-    *,
-    collector_name: str = "mac-ictrl",
-    reference_dt: Optional[datetime] = None,
+    payload: Dict[str, Any], *, collector_name: str = "mac-ictrl", reference_dt: Optional[datetime] = None
 ) -> List[CapturedEvent]:
     """Parses WeChat bill rows, raw bill text, and wallet balances into Event Protocol v1 events."""
     return _parse_app_collection(
-        payload,
-        default_channel="wechat",
-        default_wallet_channel="wechat-wallet",
-        collector_name=collector_name,
-        reference_dt=reference_dt,
+        payload, default_channel="wechat", default_wallet_channel="wechat-wallet",
+        collector_name=collector_name, reference_dt=reference_dt,
     )
 
 
 def parse_alipay_collection(
-    payload: Dict[str, Any],
-    *,
-    collector_name: str = "mac-ictrl",
-    reference_dt: Optional[datetime] = None,
+    payload: Dict[str, Any], *, collector_name: str = "mac-ictrl", reference_dt: Optional[datetime] = None
 ) -> List[CapturedEvent]:
     """Parses Alipay bill rows, raw bill text, and wallet balances into Event Protocol v1 events."""
     return _parse_app_collection(
-        payload,
-        default_channel="alipay",
-        default_wallet_channel="alipay-balance",
-        collector_name=collector_name,
-        reference_dt=reference_dt,
+        payload, default_channel="alipay", default_wallet_channel="alipay-balance",
+        collector_name=collector_name, reference_dt=reference_dt,
     )

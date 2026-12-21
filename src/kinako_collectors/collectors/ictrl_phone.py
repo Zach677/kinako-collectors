@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from kinako_collectors.collectors.ictrl_client import (
@@ -613,11 +614,28 @@ class ICtrlPhoneCollector:
                     )
                 else:
                     src_mode = self.collect_source or ("ocr" if app == "alipay" else None)
-                    payload = (
-                        self.client.collect(pages=self.pages, source=src_mode)
-                        if src_mode
-                        else self.client.collect(pages=self.pages)
-                    )
+                    max_attempts = 4 if (self.navigate and app == "wechat" and self.auth_wait_seconds > 0.0) else 1
+                    parsed = []
+                    for attempt in range(max_attempts):
+                        payload = (
+                            self.client.collect(pages=self.pages, source=src_mode)
+                            if src_mode
+                            else self.client.collect(pages=self.pages)
+                        )
+                        _check_blocked(payload)
+                        check_security_challenge_or_raise(payload, in_overlay=False)
+                        try:
+                            parsed = parser(payload, collector_name=self.collector_name, reference_dt=self.reference_dt)
+                            break
+                        except CollectorBlockedError as exc:
+                            if exc.reason != "unrecognized_screen" or attempt + 1 >= max_attempts:
+                                raise
+                            time.sleep(1.5)
+                    for event in [*parsed, *nav_snapshots]:
+                        if event.id not in seen_ids:
+                            seen_ids.add(event.id)
+                            all_events.append(event)
+                    continue
                 _check_blocked(payload)
                 check_security_challenge_or_raise(payload, in_overlay=False)
                 parsed = parser(payload, collector_name=self.collector_name, reference_dt=self.reference_dt)

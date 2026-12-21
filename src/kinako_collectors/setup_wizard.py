@@ -270,16 +270,21 @@ def run_setup_wizard(
             apps = [a.strip().lower() for a in apps_raw.split(",") if a.strip()] or ["wechat", "alipay"]
             cmd_raw = _prompt("iCTRL command", probe["ictrl_bin"] or "ictrl", input_fn)
             cmd_tokens = shlex.split(cmd_raw) or ["ictrl"]
+            ictrl_opts: Dict[str, Any] = {
+                "command": cmd_tokens,
+                "apps": apps,
+                "pages": 3,
+            }
+            if any("ictrl_rpc.py" in tok for tok in cmd_tokens) and not any(
+                tok == "--host" or tok.startswith("--host=") for tok in cmd_tokens
+            ):
+                ictrl_opts["nearby_id"] = "auto"
             entries.append(
                 CollectorEntry(
                     name=cname,
                     type="ictrl_phone",
                     enabled=True,
-                    options={
-                        "command": cmd_tokens,
-                        "apps": apps,
-                        "pages": 3,
-                    },
+                    options=ictrl_opts,
                 )
             )
 
