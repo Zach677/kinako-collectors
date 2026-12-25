@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kinako_collectors.config import ConfigError, default_config_path, load_config
 from kinako_collectors.delivery.status import read_collector_statuses
+from kinako_collectors.protocol import validate_collector_name
 from kinako_collectors.templates.presets import render_launchd_plist
 
 DEFAULT_SERVICE_LABEL = "org.zaxh.kinako.collectors"
@@ -157,7 +158,15 @@ def install_service(
 
     safe_label = validate_service_label(label)
     cfg_path = config_path.expanduser() if config_path else default_config_path()
-    load_config(cfg_path)
+    cfg = load_config(cfg_path)
+    selected_collector: Optional[str] = None
+    if collector_name is not None and str(collector_name).strip():
+        selected_collector = validate_collector_name(str(collector_name))
+        known_names = {entry.name for entry in cfg.collectors}
+        if selected_collector not in known_names:
+            raise ValueError(
+                f"Collector {selected_collector!r} not found in config ({sorted(known_names)})."
+            )
 
     exec_path = (executable or "").strip() or shutil.which("kinako-collect")
     if not exec_path:
@@ -178,7 +187,7 @@ def install_service(
         config_path=str(cfg_path),
         label=safe_label,
         interval_seconds=interval_seconds,
-        collector_name=collector_name,
+        collector_name=selected_collector,
         stdout_path=str(out_log),
         stderr_path=str(err_log),
     )
@@ -204,6 +213,7 @@ def install_service(
         "label": safe_label,
         "plist_path": str(plist_path),
         "interval_seconds": int(interval_seconds),
+        "collector_name": selected_collector,
         "stdout_path": str(out_log),
         "stderr_path": str(err_log),
     }

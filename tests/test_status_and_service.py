@@ -813,6 +813,117 @@ class SetupWizardAndServiceTests(unittest.TestCase):
                 )
             self.assertEqual(real_other.read_text(encoding="utf-8"), "keep")
 
+    def test_service_install_collector_filter_and_cli_passthrough(self) -> None:
+        from unittest import mock
+        from kinako_collectors.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_path = base / "config.json"
+            events_dir = base / "events"
+            agents_dir = base / "LaunchAgents"
+            out_log = base / "logs" / "out.log"
+            err_log = base / "logs" / "err.log"
+
+            cfg = CollectorConfig(
+                version=1,
+                delivery=DeliveryConfig(mode="folder", events_dir=str(events_dir)),
+                collectors=(
+                    CollectorEntry(
+                        name="mac-chatdb",
+                        type="bank_sms",
+                        enabled=True,
+                        options={"chat_db_path": str(base / "chat.db"), "rules": []},
+                    ),
+                    CollectorEntry(
+                        name="mac-ictrl",
+                        type="ictrl_phone",
+                        enabled=True,
+                        options={"command": ["ictrl"], "apps": ["wechat"]},
+                    ),
+                ),
+            )
+            save_config(cfg_path, cfg)
+
+            calls: List[List[str]] = []
+
+            def fake_runner(cmd):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            installed = install_service(
+                config_path=cfg_path,
+                label="org.zaxh.kinako.sms",
+                interval_seconds=600,
+                collector_name="mac-chatdb",
+                executable="/usr/local/bin/kinako-collect",
+                launch_agents_dir=agents_dir,
+                stdout_path=out_log,
+                stderr_path=err_log,
+                runner=fake_runner,
+                platform_name="darwin",
+                uid=501,
+            )
+            self.assertEqual(installed["collector_name"], "mac-chatdb")
+            parsed = plistlib.loads(Path(installed["plist_path"]).read_bytes())
+            self.assertEqual(
+                parsed["ProgramArguments"],
+                ["/usr/local/bin/kinako-collect", "run", "--config", str(cfg_path), "mac-chatdb"],
+            )
+
+            with self.assertRaises(ValueError):
+                install_service(
+                    config_path=cfg_path,
+                    label="org.zaxh.kinako.sms",
+                    collector_name="unknown-collector",
+                    executable="/usr/local/bin/kinako-collect",
+                    launch_agents_dir=agents_dir,
+                    stdout_path=out_log,
+                    stderr_path=err_log,
+                    runner=fake_runner,
+                    platform_name="darwin",
+                    uid=501,
+                )
+
+            captured: Dict[str, Any] = {}
+
+            def fake_install(**kwargs):
+                captured.update(kwargs)
+                return {
+                    "installed": True,
+                    "label": kwargs["label"],
+                    "plist_path": str(agents_dir / f"{kwargs['label']}.plist"),
+                    "interval_seconds": kwargs["interval_seconds"],
+                    "collector_name": kwargs["collector_name"],
+                    "stdout_path": str(out_log),
+                    "stderr_path": str(err_log),
+                }
+
+            cli_out: List[str] = []
+            with mock.patch("kinako_collectors.cli.install_service", side_effect=fake_install):
+                rc = cli_main(
+                    [
+                        "service",
+                        "install",
+                        "--config",
+                        str(cfg_path),
+                        "--label",
+                        "org.zaxh.kinako.sms",
+                        "--interval",
+                        "600",
+                        "--collector",
+                        "mac-chatdb",
+                        "--executable",
+                        "/usr/local/bin/kinako-collect",
+                        "--json",
+                    ],
+                    output_fn=cli_out.append,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["collector_name"], "mac-chatdb")
+            self.assertEqual(captured["interval_seconds"], 600)
+            self.assertEqual(json.loads(cli_out[0])["collector_name"], "mac-chatdb")
+
 
 if __name__ == "__main__":
     unittest.main()
