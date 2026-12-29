@@ -46,6 +46,32 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--no-notify", action="store_true", help="Disable macOS failure notifications.")
     run_p.add_argument("--json", action="store_true", help="Print JSON output.")
 
+    watch_p = subparsers.add_parser(
+        "watch",
+        help="Run collectors on a foreground loop for Rex, tmux, or terminal supervisors (no launchd plist).",
+    )
+    watch_p.add_argument("collector_name", nargs="?", help="Optional single collector name.")
+    watch_p.add_argument("--config", help="Path to config JSON.")
+    watch_p.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help="Repeat interval in seconds (default 900 when --daily-at is omitted; minimum 60).",
+    )
+    watch_p.add_argument(
+        "--daily-at",
+        default=None,
+        help="Comma-separated local 24-hour wall-clock times HH:MM (for example 21:30 or 12:30,21:30).",
+    )
+    watch_p.add_argument(
+        "--run-now",
+        action="store_true",
+        help="Run one cycle immediately before waiting (default for --interval; opt-in for --daily-at).",
+    )
+    watch_p.add_argument("--dry-run", action="store_true", help="Collect without writing or advancing watermarks.")
+    watch_p.add_argument("--no-notify", action="store_true", help="Disable macOS failure notifications.")
+    watch_p.add_argument("--max-cycles", type=int, default=None, help="Optional maximum number of cycles to execute.")
+
     append_p = subparsers.add_parser("append", help="Validate and append Event Protocol v1 JSONL.")
     append_p.add_argument("--target", required=True, help="Target events/<collector>.jsonl file.")
     append_p.add_argument("--mode", choices=["auto", "icloud", "folder"], default="auto")

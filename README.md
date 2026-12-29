@@ -57,7 +57,17 @@ kinako-collect run --dry-run
 kinako-collect run
 ```
 
-5. Manage the macOS background `launchd` service and inspect collector health:
+5. Run in a foreground terminal supervisor such as **Rex** or `tmux` (sleep/wake-safe, no `launchd` plist required):
+
+```bash
+# Headless bank SMS polling every 15 minutes
+kinako-collect watch mac-chatdb --interval 900
+
+# Daily phone bill collection at local 21:30
+kinako-collect watch mac-ictrl --daily-at 21:30
+```
+
+6. Or manage a macOS background `launchd` service and inspect collector health:
 
 ```bash
 kinako-collect service install

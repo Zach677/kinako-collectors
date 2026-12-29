@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -64,6 +65,13 @@ from kinako_collectors.setup_wizard import run_init_wizard, run_setup_wizard
 from kinako_collectors.templates.presets import (
     render_cron_lines,
     render_launchd_plist,
+)
+from kinako_collectors.watch import (
+    DEFAULT_WATCH_INTERVAL_SECONDS,
+    MIN_CLI_WATCH_INTERVAL_SECONDS,
+    install_stop_signal_handlers,
+    parse_daily_slots,
+    run_watch_loop,
 )
 
 InputFn = Callable[[str], str]
@@ -393,6 +401,67 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: Outp
     return 1 if any_failed else 0
 
 
+def _handle_watch(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: OutputFn) -> int:
+    if args.interval is not None and args.daily_at:
+        raise ConfigError("Choose either --interval or --daily-at, not both.")
+
+    daily_slots = parse_daily_slots(args.daily_at) if args.daily_at else None
+    interval_seconds: Optional[float] = None
+    if daily_slots is None:
+        raw_interval = DEFAULT_WATCH_INTERVAL_SECONDS if args.interval is None else int(args.interval)
+        if raw_interval < MIN_CLI_WATCH_INTERVAL_SECONDS:
+            raise ConfigError(
+                f"--interval must be at least {MIN_CLI_WATCH_INTERVAL_SECONDS} seconds (got {raw_interval})."
+            )
+        interval_seconds = float(raw_interval)
+
+    # Validate config and optional collector target up front so broken supervisor commands fail fast.
+    config_path = Path(args.config).expanduser() if args.config else default_config_path()
+    config = load_config(config_path)
+    if args.collector_name:
+        if not any(entry.name == args.collector_name for entry in config.collectors):
+            raise ConfigError(f"Collector not found in config: {args.collector_name!r}")
+    elif not any(entry.enabled for entry in config.collectors):
+        raise ConfigError("No enabled collectors found in config.")
+
+    run_immediately = True if daily_slots is None else bool(args.run_now)
+    collector_label = args.collector_name or "all-enabled"
+
+    def _run_cycle() -> Tuple[int, List[str]]:
+        captured: List[str] = []
+        run_args = argparse.Namespace(
+            collector_name=args.collector_name,
+            config=args.config,
+            dry_run=bool(args.dry_run),
+            no_notify=bool(args.no_notify),
+            json=False,
+        )
+        code = _handle_run(run_args, output_fn=captured.append, error_fn=captured.append)
+        return code, captured
+
+    def _flushed_out(line: str) -> None:
+        if output_fn is print:
+            print(line, flush=True)
+        else:
+            output_fn(line)
+
+    stop_event = threading.Event()
+    restore = install_stop_signal_handlers(stop_event)
+    try:
+        return run_watch_loop(
+            run_once=_run_cycle,
+            collector_label=collector_label,
+            interval_seconds=interval_seconds,
+            daily_slots=daily_slots,
+            run_immediately=run_immediately,
+            max_cycles=args.max_cycles,
+            stop_event=stop_event,
+            output_fn=_flushed_out,
+        )
+    finally:
+        restore()
+
+
 def _handle_append(args: argparse.Namespace, *, output_fn: OutputFn) -> int:
     raw_bytes = Path(args.input).expanduser().read_bytes() if args.input else sys.stdin.buffer.read()
     events, errors = decode_jsonl(raw_bytes)
@@ -645,6 +714,8 @@ def main(
             return _handle_init(args, input_fn=input_fn, output_fn=output_fn)
         if args.command == "run":
             return _handle_run(args, output_fn=output_fn, error_fn=err_out)
+        if args.command == "watch":
+            return _handle_watch(args, output_fn=output_fn, error_fn=err_out)
         if args.command == "append":
             return _handle_append(args, output_fn=output_fn)
         if args.command == "doctor":
