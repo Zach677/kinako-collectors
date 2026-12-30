@@ -14,6 +14,7 @@ from kinako_collectors.collectors.ictrl_client import (
     SubprocessICtrlClient,
     check_blocked as _check_blocked,
     ensure_runner_ready,
+    wait_for_unlocked_device,
 )
 from kinako_collectors.collectors.ictrl_parser import (
     EMPTY_BILL_MARKERS,
@@ -519,6 +520,7 @@ class ICtrlPhoneCollector:
         stop_server_after_run: bool = False,
         collect_source: Optional[str] = None,
         auth_wait_seconds: float = 0.0,
+        unlock_wait_seconds: float = 0.0,
     ) -> None:
         self.collector_name = validate_collector_name(collector_name)
         self.client = client
@@ -536,20 +538,15 @@ class ICtrlPhoneCollector:
         self.stop_server_after_run = bool(stop_server_after_run)
         self.collect_source = (collect_source or "").strip() or None
         self.auth_wait_seconds = max(0.0, float(auth_wait_seconds))
+        self.unlock_wait_seconds = max(0.0, float(unlock_wait_seconds))
 
     def preflight(self) -> Dict[str, Any]:
-        info = ensure_runner_ready(
+        return wait_for_unlocked_device(
             self.client,
             runner_device_udid=self.runner_device_udid,
             runner_bundle_id=self.runner_bundle_id,
+            unlock_wait_seconds=self.unlock_wait_seconds,
         )
-        _check_blocked(info)
-        system = info.get("system")
-        if not isinstance(system, dict) or system.get("screen_locked") is not False:
-            raise DeviceLockedError(
-                "Phone screen lock state is locked or unknown; unlock the device before collecting."
-            )
-        return info
 
     def collect(self) -> List[CapturedEvent]:
         device_info = self.preflight()

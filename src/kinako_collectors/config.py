@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from kinako_collectors.protocol import EventProtocolError, validate_collector_name
 
@@ -20,6 +21,9 @@ VALID_COLLECTOR_TYPES = (
     "enable_banking",
     "csv_bridge",
 )
+DEFAULT_BARK_GROUP = "Kinako"
+DEFAULT_BARK_START_TYPES = ("ictrl_phone",)
+DEFAULT_BARK_SUCCESS_TYPES = ("ictrl_phone",)
 
 
 class ConfigError(ValueError):
@@ -75,19 +79,58 @@ class CollectorEntry:
 
 
 @dataclass(frozen=True)
+class NotificationsConfig:
+    """Optional notification settings (macOS local alerts stay enabled; Bark is opt-in)."""
+
+    bark_url: str = ""
+    bark_url_file: str = ""
+    bark_group: str = DEFAULT_BARK_GROUP
+    bark_on_start_types: Tuple[str, ...] = DEFAULT_BARK_START_TYPES
+    bark_on_success_types: Tuple[str, ...] = DEFAULT_BARK_SUCCESS_TYPES
+    bark_on_failure: bool = True
+
+    def is_default(self) -> bool:
+        return (
+            not self.bark_url
+            and not self.bark_url_file
+            and self.bark_group == DEFAULT_BARK_GROUP
+            and self.bark_on_start_types == DEFAULT_BARK_START_TYPES
+            and self.bark_on_success_types == DEFAULT_BARK_SUCCESS_TYPES
+            and self.bark_on_failure is True
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "bark_group": self.bark_group,
+            "bark_on_failure": self.bark_on_failure,
+            "bark_on_start_types": list(self.bark_on_start_types),
+            "bark_on_success_types": list(self.bark_on_success_types),
+        }
+        if self.bark_url:
+            payload["bark_url"] = self.bark_url
+        if self.bark_url_file:
+            payload["bark_url_file"] = self.bark_url_file
+        return payload
+
+
+@dataclass(frozen=True)
 class CollectorConfig:
     """Top-level configuration file (`version: 1`)."""
 
     version: int
     delivery: DeliveryConfig
     collectors: Tuple[CollectorEntry, ...] = field(default_factory=tuple)
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "version": self.version,
             "delivery": self.delivery.to_dict(),
             "collectors": [entry.to_dict() for entry in self.collectors],
         }
+        if not self.notifications.is_default():
+            payload["notifications"] = self.notifications.to_dict()
+        return payload
 
 
 def default_config_path() -> Path:
@@ -187,7 +230,71 @@ def validate_config_dict(raw: Any) -> CollectorConfig:
 
         entries.append(CollectorEntry(name=name, type=ctype, enabled=enabled, options=dict(options)))
 
-    return CollectorConfig(version=CONFIG_VERSION, delivery=delivery, collectors=tuple(entries))
+    notifications = _validate_notifications_dict(raw.get("notifications"))
+    return CollectorConfig(
+        version=CONFIG_VERSION,
+        delivery=delivery,
+        collectors=tuple(entries),
+        notifications=notifications,
+    )
+
+
+def _validate_collector_type_list(raw_list: Any, field_name: str, default: Tuple[str, ...]) -> Tuple[str, ...]:
+    if raw_list is None:
+        return default
+    if not isinstance(raw_list, list):
+        raise ConfigError(f"{field_name} must be a JSON array.")
+    cleaned: List[str] = []
+    for item in raw_list:
+        val = str(item or "").strip()
+        if val not in VALID_COLLECTOR_TYPES:
+            raise ConfigError(f"{field_name} contains invalid collector type {val!r}.")
+        if val not in cleaned:
+            cleaned.append(val)
+    return tuple(cleaned)
+
+
+def _validate_notifications_dict(raw_notif: Any) -> NotificationsConfig:
+    if raw_notif is None:
+        return NotificationsConfig()
+    if not isinstance(raw_notif, dict):
+        raise ConfigError("'notifications' must be a JSON object.")
+
+    bark_url = str(raw_notif.get("bark_url") or "").strip()
+    if bark_url:
+        try:
+            parts = urlsplit(bark_url)
+            _ = parts.port
+        except ValueError as exc:
+            raise ConfigError(f"notifications.bark_url is malformed: {exc}") from exc
+        if parts.scheme not in ("https", "http") or not parts.hostname:
+            raise ConfigError("notifications.bark_url must be an http(s) URL with a valid hostname.")
+
+    bark_url_file = str(raw_notif.get("bark_url_file") or "").strip()
+    bark_group = str(raw_notif.get("bark_group") or DEFAULT_BARK_GROUP).strip() or DEFAULT_BARK_GROUP
+
+    bark_on_failure = raw_notif.get("bark_on_failure", True)
+    if not isinstance(bark_on_failure, bool):
+        raise ConfigError("notifications.bark_on_failure must be a boolean.")
+
+    start_types = _validate_collector_type_list(
+        raw_notif.get("bark_on_start_types"),
+        "notifications.bark_on_start_types",
+        DEFAULT_BARK_START_TYPES,
+    )
+    success_types = _validate_collector_type_list(
+        raw_notif.get("bark_on_success_types"),
+        "notifications.bark_on_success_types",
+        DEFAULT_BARK_SUCCESS_TYPES,
+    )
+    return NotificationsConfig(
+        bark_url=bark_url,
+        bark_url_file=bark_url_file,
+        bark_group=bark_group,
+        bark_on_start_types=start_types,
+        bark_on_success_types=success_types,
+        bark_on_failure=bark_on_failure,
+    )
 
 
 def load_config(path: Path) -> CollectorConfig:

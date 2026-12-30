@@ -328,6 +328,29 @@ exit 0
                 self.assertEqual(redacted, "<redacted-remote>")
                 self.assertNotIn("FAKE_SECRET_TOKEN", redacted)
 
+    def test_push_succeeds_even_when_caller_cwd_is_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            remote = self._init_remote_with_seed_files(base)
+            cache = base / "cache"
+            vanished = base / "vanished-cwd"
+            vanished.mkdir()
+            original_cwd = os.getcwd()
+            try:
+                os.chdir(vanished)
+                vanished.rmdir()
+                res = push_collector_events(
+                    remote_url=str(remote),
+                    branch="main",
+                    collector_name="mac-chatdb",
+                    events=[self._event("sms-deleted-cwd-1")],
+                    cache_dir=cache,
+                )
+            finally:
+                os.chdir(original_cwd)
+            self.assertTrue(res.did_push)
+            self.assertEqual(res.appended, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

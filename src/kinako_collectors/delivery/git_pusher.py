@@ -109,6 +109,7 @@ def _run_git(
     env: Dict[str, str],
     remote_url: str = "",
     input_bytes: Optional[bytes] = None,
+    cwd: Optional[Path] = None,
     timeout: float = 60.0,
 ) -> subprocess.CompletedProcess:
     try:
@@ -116,6 +117,7 @@ def _run_git(
             ["git", *args],
             input=input_bytes,
             capture_output=True,
+            cwd=str(cwd) if cwd is not None else None,
             env=env,
             timeout=timeout,
             check=False,
@@ -143,7 +145,7 @@ def _ensure_bare_cache(remote_url: str, cache_dir: Optional[Path], env: Dict[str
     digest = hashlib.sha256(sanitize_remote_url(remote_url).encode("utf-8")).hexdigest()[:16]
     bare_repo = root / f"{digest}.git"
     if not (bare_repo / "HEAD").is_file():
-        proc = _run_git(["init", "--bare", str(bare_repo)], env=env, remote_url=remote_url)
+        proc = _run_git(["init", "--bare", str(bare_repo)], env=env, remote_url=remote_url, cwd=root)
         if proc.returncode != 0:
             raise GitPushError(
                 "git_init_failed",
@@ -248,6 +250,7 @@ def _push_collector_events_locked(
             [*git_dir_args, "fetch", "--no-tags", "--", safe_remote, f"refs/heads/{safe_branch}"],
             env=env,
             remote_url=safe_remote,
+            cwd=bare_repo,
         )
         if fetch_proc.returncode != 0:
             raise GitPushError(
@@ -255,7 +258,7 @@ def _push_collector_events_locked(
                 _sanitized_stderr(fetch_proc.stderr, safe_remote) or "git fetch failed",
             )
 
-        rev_proc = _run_git([*git_dir_args, "rev-parse", "FETCH_HEAD"], env=env, remote_url=safe_remote)
+        rev_proc = _run_git([*git_dir_args, "rev-parse", "FETCH_HEAD"], env=env, remote_url=safe_remote, cwd=bare_repo)
         if rev_proc.returncode != 0:
             raise GitPushError(
                 "git_rev_parse_failed",
@@ -269,6 +272,7 @@ def _push_collector_events_locked(
             [*git_dir_args, "ls-tree", parent_oid, "--", rel_path],
             env=env,
             remote_url=safe_remote,
+            cwd=bare_repo,
         )
         if ls_proc.returncode != 0:
             raise GitPushError(
@@ -287,6 +291,7 @@ def _push_collector_events_locked(
                 [*git_dir_args, "show", f"{parent_oid}:{rel_path}"],
                 env=env,
                 remote_url=safe_remote,
+                cwd=bare_repo,
             )
             if show_proc.returncode != 0:
                 raise GitPushError(
@@ -329,6 +334,7 @@ def _push_collector_events_locked(
                 [*git_dir_args, "read-tree", parent_oid],
                 env=index_env,
                 remote_url=safe_remote,
+                cwd=bare_repo,
             )
             if read_tree.returncode != 0:
                 raise GitPushError(
@@ -341,6 +347,7 @@ def _push_collector_events_locked(
                 env=index_env,
                 remote_url=safe_remote,
                 input_bytes=merged,
+                cwd=bare_repo,
             )
             if hash_proc.returncode != 0:
                 raise GitPushError(
@@ -359,6 +366,7 @@ def _push_collector_events_locked(
                 ],
                 env=index_env,
                 remote_url=safe_remote,
+                cwd=bare_repo,
             )
             if update_proc.returncode != 0:
                 raise GitPushError(
@@ -370,6 +378,7 @@ def _push_collector_events_locked(
                 [*git_dir_args, "write-tree"],
                 env=index_env,
                 remote_url=safe_remote,
+                cwd=bare_repo,
             )
             if write_tree.returncode != 0:
                 raise GitPushError(
@@ -383,6 +392,7 @@ def _push_collector_events_locked(
             [*git_dir_args, "commit-tree", tree_oid, "-p", parent_oid, "-m", message],
             env=env,
             remote_url=safe_remote,
+            cwd=bare_repo,
         )
         if commit_proc.returncode != 0:
             raise GitPushError(
@@ -395,6 +405,7 @@ def _push_collector_events_locked(
             [*git_dir_args, "push", "--", safe_remote, f"{commit_oid}:refs/heads/{safe_branch}"],
             env=env,
             remote_url=safe_remote,
+            cwd=bare_repo,
         )
         if push_proc.returncode == 0:
             return GitPushResult(

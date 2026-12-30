@@ -457,3 +457,38 @@ def ensure_runner_ready(
         except (ICtrlTransportError, subprocess.TimeoutExpired) as exc:
             last_exc = exc
     raise ICtrlTransportError("iCTRL runner launched via devicectl but did not answer device_info") from last_exc
+
+
+def wait_for_unlocked_device(
+    client: ICtrlClient,
+    *,
+    runner_device_udid: Optional[str] = None,
+    runner_bundle_id: Optional[str] = None,
+    unlock_wait_seconds: float = 0.0,
+    poll_interval_seconds: float = 3.0,
+    sleep_fn: Any = time.sleep,
+    monotonic_fn: Any = time.monotonic,
+) -> Dict[str, Any]:
+    """Ensures iCTRL is reachable and unlocked, optionally waiting up to `unlock_wait_seconds` for unlock."""
+    deadline = monotonic_fn() + max(0.0, float(unlock_wait_seconds))
+    while True:
+        try:
+            info = ensure_runner_ready(
+                client,
+                runner_device_udid=runner_device_udid,
+                runner_bundle_id=runner_bundle_id,
+            )
+            check_blocked(info)
+            system = info.get("system")
+            if isinstance(system, dict) and system.get("screen_locked") is False:
+                return info
+            pending_exc: Exception = DeviceLockedError(
+                "Phone screen lock state is locked or unknown; unlock the device before collecting."
+            )
+        except (DeviceLockedError, ICtrlTransportError) as exc:
+            pending_exc = exc
+
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            raise pending_exc
+        sleep_fn(min(max(0.1, float(poll_interval_seconds)), remaining))

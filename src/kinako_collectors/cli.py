@@ -48,6 +48,11 @@ from kinako_collectors.delivery.status import (
     record_collector_status,
     sanitize_status_message,
 )
+from kinako_collectors.notifications import (
+    notify_bark_failed,
+    notify_collector_starting,
+    notify_collector_succeeded,
+)
 from kinako_collectors.protocol import (
     CapturedEvent,
     EventProtocolError,
@@ -155,6 +160,7 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
             stop_server_after_run=stop_after,
             collect_source=collect_source,
             auth_wait_seconds=float(opts.get("auth_wait_seconds", 0.0)),
+            unlock_wait_seconds=float(opts.get("unlock_wait_seconds", 0.0)),
         )
         return collector.collect(), None
 
@@ -302,6 +308,14 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: Outp
         delivered_appended = 0
         delivery_succeeded = False
         try:
+            if not args.dry_run and not args.no_notify:
+                unlock_wait = float(entry.options.get("unlock_wait_seconds", 0.0)) if entry.type == "ictrl_phone" else 0.0
+                notify_collector_starting(
+                    config.notifications,
+                    collector_name=entry.name,
+                    collector_type=entry.type,
+                    unlock_wait_seconds=unlock_wait,
+                )
             events, commit_watermark = _collect_from_entry(entry)
             if args.dry_run:
                 reports.append(
@@ -325,6 +339,15 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: Outp
                 status="ok",
                 events_appended=delivered_appended,
             )
+            if not args.no_notify:
+                notify_collector_succeeded(
+                    config.notifications,
+                    collector_name=entry.name,
+                    collector_type=entry.type,
+                    collected=len(events),
+                    appended=delivered_appended,
+                    skipped=int(delivered_report.get("skipped_duplicates", 0)),
+                )
             item_report: Dict[str, Any] = {
                 "collector": entry.name,
                 "dry_run": False,
@@ -372,6 +395,13 @@ def _handle_run(args: argparse.Namespace, *, output_fn: OutputFn, error_fn: Outp
                 )
                 if not args.no_notify:
                     notify_macos_blocked(entry.name, fail_code, fail_msg)
+                    notify_bark_failed(
+                        config.notifications,
+                        collector_name=entry.name,
+                        collector_type=entry.type,
+                        code=fail_code,
+                        message=fail_msg,
+                    )
             fail_item: Dict[str, Any] = {
                 "collector": entry.name,
                 "dry_run": bool(args.dry_run),
