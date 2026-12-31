@@ -1,110 +1,112 @@
 # kinako-collectors
 
-Standalone, MIT-licensed external event collectors for [Kinako Event Protocol v1](docs/event-protocol-v1.md).
+Standalone, MIT-licensed, zero-dependency **Swift 6.2** collectors for [Kinako Event Protocol v1](docs/event-protocol-v1.md).
+
+Designed both as a fast standalone macOS CLI (`kinako-collect`) for any personal bookkeeping workflow and as an embeddable SwiftPM library (`KinakoCollectorsKit`) for macOS apps.
 
 ## Architecture
 
 ```text
-+-------------------------------------------------------------------+
-| Collectors (Python 3.9+ stdlib only)                              |
-|  - bank_sms       (macOS Messages chat.db snapshot + rules)       |
-|  - ictrl_phone    (local iCTRL RPC + Set-of-Mark safety guards)   |
-|  - simplefin      (SimpleFIN Bridge accounts & transactions)      |
-|  - enable_banking (Enable Banking PSD2 balances & transactions)   |
-|  - csv_bridge     (declarative CSV/TSV with public presets)       |
-+-------------------------------+-----------------------------------+
++----------------------------------------------------------------------+
+| KinakoCollectorsKit (Swift 6.2, macOS 14+, zero external packages)   |
+|  - bank_sms    : SQLite sqlite3_backup WAL snapshot + attributedBody |
+|  - ictrl_phone : Native HMAC-SHA256/PRF-CTR ictrl-v1 HTTP keep-alive |
+|                  + dnssd LAN/AWDL discovery                          |
+|                  + Device-independent geometry (SE -> Pro Max)       |
+|                  + 4-Layer Universal Popup Dismisser                 |
++-------------------------------+--------------------------------------+
                                 |
                                 v  Event Protocol v1 JSONL
-+-------------------------------+-----------------------------------+
-| Delivery Layer (single-collector ownership: events/<name>.jsonl)  |
-|  - icloud : macOS `kinako-event-append` (NSFileCoordinator,       |
-|             fail-closed on .icloud/FPFS/conflicts/symlinks)       |
-|             + coarse 6h/transition `events/_status/<name>.json`   |
-|  - folder : locked atomic append (O_NOFOLLOW + flock + os.replace)|
-|  - git    : bare-cache Git plumbing push of events/<name>.jsonl   |
-|             (local-only CollectorStatus, zero status Git commits) |
-+-------------------------------+-----------------------------------+
-                                |
-                                v
-               Kinako Workspace (events/<collector>.jsonl)
++-------------------------------+--------------------------------------+
+| Delivery Layer (single-collector ownership: events/<name>.jsonl)     |
+|  - icloud : In-process KinakoEventAppendCore (NSFileCoordinator,     |
+|             fail-closed on .icloud/FPFS/conflicts/symlinks)          |
+|  - folder : In-process atomic append via EventAppender               |
+|  - git    : Bare-cache Git plumbing push of events/<name>.jsonl      |
++-------------------------------+--------------------------------------+
 ```
 
-## Quick Start
+## Key Highlights
 
-1. Install the CLI with `uv` (recommended) or editable `pip`:
+- **Zero Subprocess Overhead**: Native `CryptoKit` `ictrl-v1` encryption over persistent HTTP/1.1 keep-alive connections (with system proxy bypass on LAN and direct AWDL IPv6 support) replaces per-call Python subprocesses. Reuses existing `~/.ictrl/token.json` and `~/.ictrl/devices.json` with zero re-pairing.
+- **Device-Independent Geometry**: Every tap margin, swipe length, header cutoff, and list row anchor scales proportionally from the runtime `ScreenSize` (verified across iPhone SE, iPhone 15, and iPhone 16 Pro Max).
+- **4-Layer Universal Popup Dismisser**:
+  - **L0 Security Hard-Stop**: Stops immediately with zero taps on CAPTCHA, login, password, or payment confirmation screens.
+  - **L1 XCTest Tree**: Dismisses safe whitelist labels (`暂不`, `我知道了`, `跳过`, `关闭`, etc.) and standalone unlabeled close icons (`Button`, `Image`, `Other` sized `16..56pt`), handling H5/AntUI promo modals such as Yu'e Bao.
+  - **L2 OCR Text**: Dismisses Canvas/WebView safe labels verified across two consecutive OCR reads.
+  - **L3 Optional Vision LLM + Local macOS `Vision.framework` Safety Gate**: Off by default for zero-cloud privacy. Supports Google Gemini (`gemini-3.5-flash-lite`) or any OpenAI-compatible vision endpoint (`deepseek-flash`, `qwen-vl`, `gpt-4.1-mini`, or local Ollama). Every VLM coordinate is double-checked against local macOS `Vision.framework` OCR and rejected if within `24pt` of any forbidden button (`确认支付`, `立即领取`, `升级`, etc.).
+  - **L4 Auto Debug Snapshots**: Saves JPEG + accessibility/OCR dumps to `~/.local/state/kinako-collectors/debug/` (auto-pruned) whenever a blocking modal cannot be safely dismissed.
+
+## Build & Install
 
 ```bash
-uv tool install --editable .
-# or: python3 -m pip install -e . --no-build-isolation
+swift test
+swift build -c release
+cp .build/release/kinako-collect ~/.local/bin/kinako-collect
 ```
 
-2. Run zero-hand-edit guided setup (auto-detects `iCloud Drive/Kinako`, probes `chat.db` Full Disk Access and `ictrl`, builds `kinako-event-append`, tests sample SMS rules live, and optionally installs `launchd`):
+## CLI Usage
 
 ```bash
-kinako-collect setup
-```
+# Discover iCTRL devices on LAN and AWDL
+kinako-collect scan
 
-3. Check environment and target health:
-
-```bash
+# Check delivery targets, Bark notifications, Vision config, and collectors
 kinako-collect doctor
-```
 
-4. Run enabled collectors (use `--dry-run` to preview without writing, updating status, or advancing watermarks):
-
-```bash
-kinako-collect run --dry-run
+# Run all enabled collectors or a single collector
 kinako-collect run
-```
+kinako-collect run mac-chatdb
+kinako-collect run mac-ictrl
 
-5. Run in a foreground terminal supervisor such as **Rex** or `tmux` (sleep/wake-safe, no `launchd` plist required):
+# Re-deliver locally spooled events after a transient network/Git outage (zero phone re-run)
+kinako-collect flush
 
-```bash
-# Headless bank SMS polling every 15 minutes
+# Run in foreground (Rex / tmux friendly, SIGINT/SIGTERM clean exit)
 kinako-collect watch mac-chatdb --interval 900
-
-# Daily phone bill collection at local 21:30
 kinako-collect watch mac-ictrl --daily-at 21:30
+
+# Test Layer-3 Vision popup detection on any local screenshot
+kinako-collect test-vision ~/Downloads/popup.jpg
 ```
 
-6. Or manage a macOS background `launchd` service and inspect collector health:
+## Optional Layer-3 Vision Configuration
 
-```bash
-kinako-collect service install
-kinako-collect service status
-kinako-collect service logs
-kinako-collect service uninstall
+Add an optional `"vision"` block to `~/.config/kinako-collectors/config.json`:
+
+### Option A: Google Gemini (`gemini-3.5-flash-lite`, fast and low-cost)
+
+```json
+"vision": {
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "api_key_env": "GEMINI_API_KEY",
+  "max_visual_taps_per_run": 2
+}
 ```
+
+Or provide `"api_key"` directly (or `"api_key_file": "~/.config/kinako-collectors/gemini.key"` with `chmod 600`).
+
+### Option B: OpenAI-Compatible (DeepSeek `deepseek-flash`, Qwen-VL, GPT-4.1-mini, or local Ollama)
+
+```json
+"vision": {
+  "provider": "openai_compatible",
+  "base_url": "https://api.deepseek.com/v1",
+  "model": "deepseek-flash",
+  "api_key_env": "DEEPSEEK_API_KEY",
+  "max_visual_taps_per_run": 2
+}
+```
+
+For local zero-cloud Ollama (`qwen2.5vl:7b`), set `"base_url": "http://127.0.0.1:11434/v1"` and leave `"api_key"` empty.
+
+## Delivery Modes
+
+| Mode | Event Delivery | Health Status |
+|------|----------------|---------------|
+| `icloud` | In-process `KinakoEventAppendCore.EventAppender` (`NSFileCoordinator` with `options: []`, symlink/placeholder/conflict fail-closed checks). | Coarse 6h / state-change `events/_status/<collector>.json` via coordinated LWW writer. |
+| `folder` | In-process `KinakoEventAppendCore.EventAppender` with symlink rejection and ID deduplication. | Coarse 6h / state-change `<events_dir>/_status/<collector>.json` via coordinated LWW writer. |
+| `git` | Bare-cache Git plumbing (`fetch`, `read-tree`, `hash-object`, `update-index`, `write-tree`, `commit-tree`, `push`) with `flock` serialization, transient network retry, pending spool (`kinako-collect flush`), and credential redaction. | Zero status commits to Git branches; writes locally to `~/Library/Application Support/Kinako/CollectorStatus/<collector>.json` (or `delivery.status_dir`) and notifies via macOS alerts and optional Bark push. |
 
 See [iPhone Shortcuts Dual-Active Capture Guide](docs/shortcuts-templates.md) to pair real-time iPhone Bank SMS and Apple Pay automations with Mac collectors.
-
-## Delivery Modes & Transport-Aware Status
-
-| Mode | Event Delivery Safety | Collector Health Status |
-|------|-----------------------|-------------------------|
-| `icloud` | Routes exclusively through Swift `kinako-event-append` with `NSFileCoordinator` (`options: []`), `lstat` symlink checks, `.icloud` and FPFS dataless fail-closed checks, `NSFileVersion` conflict fail-closed checks, and bounded timeout. Never raw-writes to iCloud Drive. | Writes `events/_status/<collector>.json` via `kinako-event-append --write-status` (`updated_at` LWW) only on first write, state/error transitions, new events appended, or `>= 6h` intervals. |
-| `folder` | Rejects iCloud paths, rejects symlinks (`lstat` + `O_NOFOLLOW`), uses exclusive `fcntl.flock`, validates existing JSONL, deduplicates IDs, skips writes when 0 new lines arrive, and replaces atomically via `os.replace`. | Same coarse throttle and LWW guard to `<events_dir>/_status/<collector>.json`. |
-| `git` | Uses a dedicated bare cache repository and Git plumbing (`fetch`, `read-tree`, `hash-object`, `update-index`, `write-tree`, `commit-tree`, `push`) to update only `events/<collector>.jsonl`. Retries non-fast-forward rejections up to 3 times and never creates empty commits or modifies any working tree. | Never commits status files to Git branches. Writes locally to `~/Library/Application Support/Kinako/CollectorStatus/<collector>.json` and sends a macOS notification when blocked or errored. |
-
-## Collectors
-
-- `bank_sms`: Validates `chat.db` plus `-wal`/`-shm` with `lstat`, opens read-only via SQLite URI (`?mode=ro`) and snapshots atomically into `:memory:` via SQLite Online Backup (`backup()`) with `PRAGMA query_only = ON`, decodes `attributedBody` `typedstream` payloads in pure Python, applies declarative regex rules, emits Kinako-compatible `sms-<12hex>` `trade_no` values, and commits the `ROWID` watermark only after delivery succeeds.
-- `ictrl_phone`: Wraps a user-installed local `ictrl` CLI / RPC script with LAN-first Bonjour auto-discovery (`nearby_id: "auto"` via `scan`, falling back to AWDL `--nearby` with zero hardcoded IP), optional `devicectl` runner start/stop lifecycle, and strict zero-blind-tap guards: requires unlocked screen preflight, hard-stops immediately on CAPTCHA / slider / password / biometric / payment confirmation prompts (including across paginated `collect.pages`), dismisses safe alerts via Tier 1 exact-match whitelist and Tier 2 explicit clickable unlabeled Accessibility buttons (`16–48pt` inside declared overlay bounds, outside `96pt` system bars, and `>= 24pt` from forbidden action buttons), and exposes an optional library hook (`set_of_mark_selector`, not enabled by default in the CLI) for Tier 3 Set-of-Mark closed-set numbered selection (`1..K` or `NONE`, never raw pixel regression) with a hard cap of `<= 1` visual-assisted tap per collection run. Every dismissal tier re-fetches `page_source` before tapping to verify overlay persistence, unchanged screen bounds, `<= 2pt` shift, and `>= 24pt` forbidden-button clearance.
-- `simplefin`: Fetches SimpleFIN Bridge `/accounts` payloads and emits both balance snapshots and posted transactions.
-- `enable_banking`: Converts Enable Banking PSD2 account balance and booked transaction JSON payloads into Event Protocol v1 events.
-- `csv_bridge`: Decodes UTF-8, UTF-8-BOM, UTF-16, and GB18030 CSV/TSV files with declarative column mappings and built-in presets (`apple_card`, `chase`, `wise`, `revolut`).
-
-## Privacy and Clean-Room Guarantees
-
-- MIT-licensed with zero runtime Python dependencies and zero GPL `beancount` imports.
-- Each collector writes only to its own `events/<collector>.jsonl` with a matching `source_file` so Kinako can fold dual-active SMS collectors cleanly across minute boundaries.
-- Config files are written with `0600` permissions and credentials are never logged in error output or notifications.
-- Anti-bot, CAPTCHA, password, and payment-confirmation states always fail closed instead of attempting any bypass.
-
-## Development and Testing
-
-```bash
-swift test --package-path swift/kinako-event-append
-swift build -c release --package-path swift/kinako-event-append
-PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -v
-```

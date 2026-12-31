@@ -4,15 +4,15 @@
 
 - This repository is MIT-licensed and standalone.
 - Keep zero GPL third-party imports anywhere in code, tests, or packaging (never import GPL `beancount` or any copyleft accounting package).
-- Do not include personal data, personal bank account names, real ledgers, non-public samples, card numbers, phone numbers, local home paths, or AI attribution in any file. Use synthetic names such as `Maple Bank`, `Harbor Tea`, `bank-maple`, and `4321` for samples and tests; public CSV format preset identifiers (for example `chase`, `wise`, `apple_card`, `revolut`) are permitted.
+- Do not include personal data, personal bank account names, real ledgers, non-public samples, card numbers, phone numbers, local home paths, or AI attribution in any file. Use synthetic names such as `Maple Bank`, `Harbor Tea`, `bank-maple`, and `4321` for samples and tests.
 
 ## Runtime Constraints
 
-- `src/kinako_collectors/` and `tests/` must use Python 3.9+ standard library only (verified under macOS `/usr/bin/python3`, Python 3.9.6).
-- Use `from __future__ import annotations` and avoid Python 3.10+ runtime syntax (`isinstance(x, A | B)`, `match`/`case`).
-- `swift/kinako-event-append/` uses Swift 6.2 with Foundation and Darwin only, and compiles with `.treatAllWarnings(as: .error)`.
-- Never write raw bytes directly to iCloud Drive paths; always route iCloud Drive appends through `kinako-event-append` using `NSFileCoordinator` (`options: []`, never `.forReplacing`) and fail closed on `.icloud` placeholders, dataless FPFS files, unresolved conflicts, or symlinks.
-- Never attempt to solve, drag, or bypass CAPTCHAs or rate-limit challenges. Collectors must stop immediately and report `blocked_by`.
+- Pure Swift 6.2 root SwiftPM package (`KinakoCollectorsKit`, `KinakoEventAppendCore`, `kinako-collect`, `kinako-event-append`) targeting macOS 14+ with zero third-party Swift package dependencies and `.treatAllWarnings(as: .error)`.
+- Link only Apple system frameworks (`Foundation`, `CryptoKit`, `Vision`, `CoreGraphics`, `ImageIO`, `Darwin`, `dnssd`) and system `libsqlite3`.
+- All UI geometry in `ictrl_phone` must be proportional to the dynamically detected device `ScreenSize` (no hardcoded iPhone model point bounds).
+- Never write raw bytes directly to iCloud Drive paths; route iCloud Drive appends through `KinakoEventAppendCore.EventAppender` (`NSFileCoordinator` with `options: []`, never `.forReplacing`) and fail closed on `.icloud` placeholders, dataless FPFS files, unresolved conflicts, or symlinks.
+- Never attempt to solve, drag, or bypass CAPTCHAs, password prompts, biometric dialogs, or payment confirmations. Stop immediately and report `blocked_by` (except passive wait when the user authorizes Face ID on-device).
 
 ## Style
 
@@ -21,6 +21,5 @@
 
 ## Verification Commands
 
-- `swift test --package-path swift/kinako-event-append`
-- `swift build -c release --package-path swift/kinako-event-append`
-- `PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -v`
+- `swift test`
+- `swift build -c release`
