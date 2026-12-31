@@ -27,6 +27,7 @@ private func makeValidTestJPEG() -> Data {
 
 private actor MockICtrlTransport: ICtrlTransport {
     var pageSources: [JSONValue]
+    var springboardSources: [JSONValue]
     var screenTexts: [JSONValue]
     var screenshotBytes: Data
     var taps: [(Double, Double)] = []
@@ -38,11 +39,13 @@ private actor MockICtrlTransport: ICtrlTransport {
 
     init(
         pageSources: [JSONValue] = [],
+        springboardSources: [JSONValue] = [],
         screenTexts: [JSONValue] = [],
         screenshotBytes: Data = makeValidTestJPEG(),
         deviceInfo: JSONValue = .object(["system": .object(["screen_locked": .bool(false)])])
     ) {
         self.pageSources = pageSources
+        self.springboardSources = springboardSources
         self.screenTexts = screenTexts
         self.screenshotBytes = screenshotBytes
         self.deviceInfoPayload = deviceInfo
@@ -56,6 +59,12 @@ private actor MockICtrlTransport: ICtrlTransport {
     }
 
     func pageSource(visibleOnly: Bool, maxChildren: Int, bundleID: String?) async throws -> JSONValue {
+        if bundleID == "com.apple.springboard" {
+            if springboardSources.count > 1 {
+                return springboardSources.removeFirst()
+            }
+            return springboardSources.first ?? .object(["source": .string("")])
+        }
         if failFirstPageSourceWithBackgroundError {
             failFirstPageSourceWithBackgroundError = false
             throw ICtrlTransportError.rpcError(code: -32004, message: "app is in the background")
@@ -494,7 +503,25 @@ struct PopupAndParsersTests {
         let screen = ScreenSize(width: 440, height: 956)
         let base = "Application, {{0, 0}, {440, 956}}\n"
 
-        // R2-B1: "请输入登录密码" during passiveAuthWait MUST hard-stop immediately before tapping 钱包.
+        // R2-B1: "请输入登录密码" during passiveAuthWait MUST hard-stop immediately before tapping 钱包,
+        // while a genuine WeChat Face ID lock screen showing BOTH "使用面容ID解锁" and fallback "验证支付密码"
+        // MUST wait passively (zero taps) until cleared, and CAPTCHA alongside Face ID MUST still hard-stop.
+        #expect(try PopupSafety.checkPassiveBiometricOrThrow(
+            nodes: [
+                AccessibilityNode(type: "StaticText", label: "使用面容ID解锁", frame: PointRect(x: 100, y: 300, width: 240, height: 30)),
+                AccessibilityNode(type: "Button", label: "验证支付密码", frame: PointRect(x: 120, y: 480, width: 200, height: 44)),
+            ],
+            ocrItems: []
+        ) == true)
+        #expect(throws: ICtrlTransportError.self) {
+            _ = try PopupSafety.checkPassiveBiometricOrThrow(
+                nodes: [
+                    AccessibilityNode(type: "StaticText", label: "使用面容ID解锁", frame: PointRect(x: 100, y: 300, width: 240, height: 30)),
+                    AccessibilityNode(type: "StaticText", label: "请完成图形验证码", frame: PointRect(x: 100, y: 360, width: 240, height: 30)),
+                ],
+                ocrItems: []
+            )
+        }
         let loginPassSrc = [
             base + "  Button, label: '我', {{120, 300}, {200, 40}}",
             base + "  Button, label: '服务', {{120, 300}, {200, 40}}",
@@ -620,5 +647,78 @@ struct PopupAndParsersTests {
         }
         let remainingJSONs = ((try? FileManager.default.contentsOfDirectory(atPath: pruneDir.path)) ?? []).filter { $0.hasSuffix(".json") }
         #expect(remainingJSONs.count == 10)
+    }
+
+    @Test("Top notification banner guard waits passively for SpringBoard/in-app banners and refuses persistent banners")
+    func topNotificationBannerGuard() async throws {
+        let screen = ScreenSize(width: 440, height: 956)
+        let target = PointRect(x: 370, y: 62, width: 52, height: 40)
+
+        // Normal NavigationBar (44pt) does NOT trigger a false positive.
+        let normalApp = """
+        Application, label: 'WeChat', {{0, 0}, {440, 956}}
+          Window, {{0, 0}, {440, 956}}
+            NavigationBar, {{0, 59}, {440, 44}}
+              Button, label: '账单', {{370, 62}, {52, 40}}
+        """
+        #expect(PopupSafety.hasTopNotificationBanner(springboardSource: "", appSource: normalApp, target: target, screen: screen) == false)
+
+        // SpringBoard push banner triggers detection.
+        let sbBanner = """
+        Application, label: 'SpringBoard', {{0, 0}, {440, 956}}
+          Window, {{0, 0}, {440, 956}}
+            Other, label: 'NotificationShortLookView', {{12, 54}, {416, 86}}
+        """
+        #expect(PopupSafety.hasTopNotificationBanner(springboardSource: sbBanner, appSource: normalApp, target: target, screen: screen) == true)
+
+        // In-app secondary overlay window (WeChat top message banner) triggers detection.
+        let inAppBanner = normalApp + "\n" + """
+          Window, {{0, 0}, {440, 956}}
+            Other, {{12, 50}, {416, 82}}
+              StaticText, label: 'Friend: hello', {{72, 68}, {280, 24}}
+        """
+        #expect(PopupSafety.hasTopNotificationBanner(springboardSource: "", appSource: inAppBanner, target: target, screen: screen) == true)
+
+        // safeTapNode waits passively until the SpringBoard banner disappears, then taps the top-bar button once.
+        let tWait = MockICtrlTransport(
+            pageSources: [
+                .object(["source": .string(normalApp)]),
+                .object(["source": .string(normalApp)]),
+            ],
+            springboardSources: [
+                .object(["source": .string(sbBanner)]),
+                .object(["source": .string(sbBanner)]),
+                .object(["source": .string("Application, label: 'SpringBoard', {{0, 0}, {440, 956}}")]),
+            ]
+        )
+        let collector = ICtrlPhoneCollector(
+            collectorName: "test",
+            options: ICtrlPhoneOptions(apps: ["wechat"], navigate: true),
+            transport: tWait,
+            knownCache: .init(url: nil),
+            debugDir: nil,
+            sleepHandler: { _ in }
+        )
+        let billBtn = AccessibilityNode(type: "Button", label: "账单", frame: target)
+        try await collector.safeTapNode(billBtn, bundleID: ICtrlPhoneCollector.wechatBundleID, screen: screen, currentSource: normalApp)
+        #expect((await tWait.taps).count == 1)
+
+        // Persistent banner that never disappears fails closed with zero taps.
+        let tPersistent = MockICtrlTransport(
+            pageSources: [.object(["source": .string(normalApp)])],
+            springboardSources: [.object(["source": .string(sbBanner)])]
+        )
+        let collector2 = ICtrlPhoneCollector(
+            collectorName: "test",
+            options: ICtrlPhoneOptions(apps: ["wechat"], navigate: true),
+            transport: tPersistent,
+            knownCache: .init(url: nil),
+            debugDir: nil,
+            sleepHandler: { _ in }
+        )
+        await #expect(throws: ICtrlTransportError.self) {
+            try await collector2.safeTapNode(billBtn, bundleID: ICtrlPhoneCollector.wechatBundleID, screen: screen, currentSource: normalApp)
+        }
+        #expect((await tPersistent.taps).isEmpty)
     }
 }

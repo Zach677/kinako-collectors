@@ -54,10 +54,15 @@ extension ICtrlPhoneCollector {
                     break
                 }
                 if items.contains(where: { $0.label.contains("账单详情") }) {
-                    let res = try await readNodes(bundleID: Self.alipayBundleID, fallbackScreen: activeScreen)
-                    if let back = ScreenGeometry.findNode(in: res.nodes, label: "返回", type: "Button") {
-                        try await tapNode(back)
-                    }
+                    let backSwipe = activeScreen.backGestureSwipe
+                    let swipeRes = try await transport.swipe(
+                        direction: "right",
+                        distance: backSwipe.distance,
+                        x: backSwipe.x,
+                        y: backSwipe.y,
+                        velocity: "precise"
+                    )
+                    try ICtrlBlockedGuard.check(swipeRes)
                 } else if attempt == 2 || attempt == 6 {
                     _ = try await dismisser.dismissVisiblePopup(screen: activeScreen, cachedOCR: items, contextLabel: "alipay-bill-list")
                 }
@@ -104,14 +109,23 @@ extension ICtrlPhoneCollector {
                 _ = try await transport.tap(x: pending.timeItem.centerX, y: pending.timeItem.centerY)
                 let detailEvent = try await readAlipayDetail(screen: activeScreen, dismisser: dismisser, sourceFile: sourceFile)
 
-                let (backNodes, _) = try await waitFor(
-                    bundleID: Self.alipayBundleID,
-                    initialScreen: activeScreen,
-                    dismisser: dismisser,
-                    label: "Alipay 详情返回"
-                ) { ScreenGeometry.findNode(in: $0, label: "返回", type: "Button") != nil }
-                if let back = ScreenGeometry.findNode(in: backNodes, label: "返回", type: "Button") {
-                    try await tapNode(back)
+                // Prefer mid-screen left-edge swipe back (y = 52%) to avoid top notification banners;
+                // fall back to banner-guarded top-left 返回 only if 账单详情 is still visible.
+                let backSwipe = activeScreen.backGestureSwipe
+                let swipeRes = try await transport.swipe(
+                    direction: "right",
+                    distance: backSwipe.distance,
+                    x: backSwipe.x,
+                    y: backSwipe.y,
+                    velocity: "precise"
+                )
+                try ICtrlBlockedGuard.check(swipeRes)
+                try await sleepHandler(220)
+                let afterBack = try await readNodes(bundleID: Self.alipayBundleID, fallbackScreen: activeScreen)
+                if ScreenGeometry.findNode(in: afterBack.nodes, label: "账单详情") != nil,
+                   let back = ScreenGeometry.findNode(in: afterBack.nodes, label: "返回", type: "Button")
+                {
+                    try await safeTapNode(back, bundleID: Self.alipayBundleID, screen: afterBack.screen, currentSource: afterBack.rawSource)
                 }
 
                 guard let ev = detailEvent else {
@@ -288,7 +302,7 @@ extension ICtrlPhoneCollector {
         sourceFile: String
     ) async throws -> CapturedEvent? {
         do {
-            let (topNodes, detailScreen) = try await waitFor(
+            let (topNodes, detailScreen, _) = try await waitFor(
                 bundleID: Self.alipayBundleID,
                 initialScreen: screen,
                 dismisser: dismisser,
@@ -339,7 +353,8 @@ extension ICtrlPhoneCollector {
 
     private func backToAlipayMine(screen: ScreenSize, dismisser: PopupDismisser) async throws -> ([AccessibilityNode], ScreenSize) {
         var stuckWithoutBack = 0
-        for _ in 0 ..< 6 {
+        var lastSwipeSig = ""
+        for _ in 0 ..< 8 {
             let res = try await readNodes(bundleID: Self.alipayBundleID, fallbackScreen: screen)
             let ns = res.nodes
             let activeScreen = res.screen
@@ -348,11 +363,30 @@ extension ICtrlPhoneCollector {
             {
                 return (ns, activeScreen)
             }
-            if let back = ScreenGeometry.findNode(in: ns, label: "返回", type: "Button")
+            if let mine = ScreenGeometry.findNode(in: ns, label: "我的", type: "Button"),
+               mine.frame.centerY >= activeScreen.height * 0.80
+            {
+                stuckWithoutBack = 0
+                try await tapNode(mine)
+            } else if let back = ScreenGeometry.findNode(in: ns, label: "返回", type: "Button")
                 ?? ScreenGeometry.findNode(in: ns, label: "我的", type: "Button")
             {
                 stuckWithoutBack = 0
-                try await tapNode(back)
+                let sig = Self.nodeSignature(ns)
+                if back.label == "返回", sig != lastSwipeSig {
+                    lastSwipeSig = sig
+                    let backSwipe = activeScreen.backGestureSwipe
+                    let swipeRes = try await transport.swipe(
+                        direction: "right",
+                        distance: backSwipe.distance,
+                        x: backSwipe.x,
+                        y: backSwipe.y,
+                        velocity: "precise"
+                    )
+                    try ICtrlBlockedGuard.check(swipeRes)
+                } else {
+                    try await safeTapNode(back, bundleID: Self.alipayBundleID, screen: activeScreen, currentSource: res.rawSource)
+                }
             } else {
                 stuckWithoutBack += 1
                 if stuckWithoutBack == 1 || stuckWithoutBack == 3 {

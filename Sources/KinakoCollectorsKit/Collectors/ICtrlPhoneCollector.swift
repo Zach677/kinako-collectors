@@ -134,7 +134,7 @@ public struct ICtrlPhoneCollector: Sendable {
         }
         try await tapNode(meBtn)
 
-        let (svcNodes, _) = try await waitFor(
+        let (svcNodes, _, _) = try await waitFor(
             bundleID: Self.wechatBundleID,
             initialScreen: screen,
             dismisser: dismisser,
@@ -149,7 +149,7 @@ public struct ICtrlPhoneCollector: Sendable {
 
         // Passively wait for Face ID unlock (zero taps, never triggers password hard-stop during authWaitSeconds).
         let faceTries = options.authWaitSeconds > 0 ? max(16, Int(options.authWaitSeconds / 1.2) + 4) : 16
-        let (walletEntryNodes, activeScreen) = try await waitFor(
+        let (walletEntryNodes, activeScreen, _) = try await waitFor(
             bundleID: Self.wechatBundleID,
             initialScreen: screen,
             dismisser: dismisser,
@@ -166,7 +166,7 @@ public struct ICtrlPhoneCollector: Sendable {
         }
         try await tapNode(walletBtn)
 
-        var (walletNodes, walletScreen) = try await waitFor(
+        var (walletNodes, walletScreen, walletSource) = try await waitFor(
             bundleID: Self.wechatBundleID,
             initialScreen: activeScreen,
             dismisser: dismisser,
@@ -187,8 +187,9 @@ public struct ICtrlPhoneCollector: Sendable {
             }).flatMap({ BillParsers.parseVoiceOverAmount($0.label) }) {
                 events.append(BillParsers.makeWalletSnapshot(channel: "wechat-lingqiantong", timestamp: timestamp, balance: lqtBal, sourceFile: sourceFile))
             }
-            let (lqtEvents, refreshedWallet) = try await readWeChatLQTEarnings(
+            let (lqtEvents, refreshedWallet, refreshedSource) = try await readWeChatLQTEarnings(
                 walletNodes: walletNodes,
+                walletSource: walletSource,
                 screen: walletScreen,
                 dismisser: dismisser,
                 sourceFile: sourceFile,
@@ -197,17 +198,18 @@ public struct ICtrlPhoneCollector: Sendable {
             )
             events.append(contentsOf: lqtEvents)
             walletNodes = refreshedWallet
+            walletSource = refreshedSource
         }
 
         guard let billBtn = ScreenGeometry.findNode(in: walletNodes, label: "账单", type: "Button") else {
             throw ICtrlTransportError.blocked(reason: "navigation_failed", message: "WeChat 账单 button not found.")
         }
-        try await tapNode(billBtn)
+        try await safeTapNode(billBtn, bundleID: Self.wechatBundleID, screen: walletScreen, currentSource: walletSource)
 
         let isList: @Sendable ([AccessibilityNode]) -> Bool = { ns in
             ns.contains { BillParsers.parseWeChatListRow($0.label, today: today) != nil }
         }
-        var (nodes, listScreen) = try await waitFor(
+        var (nodes, listScreen, _) = try await waitFor(
             bundleID: Self.wechatBundleID,
             initialScreen: walletScreen,
             dismisser: dismisser,
@@ -273,7 +275,7 @@ public struct ICtrlPhoneCollector: Sendable {
                 try await tapNode(pending.node)
                 let detailEvent: CapturedEvent?
                 do {
-                    let (detailNodes, detailScreen) = try await waitFor(
+                    let (detailNodes, detailScreen, _) = try await waitFor(
                         bundleID: Self.wechatBundleID,
                         initialScreen: listScreen,
                         dismisser: dismisser,
@@ -290,7 +292,7 @@ public struct ICtrlPhoneCollector: Sendable {
 
                 let backSwipe = listScreen.backGestureSwipe
                 _ = try await transport.swipe(direction: "right", distance: backSwipe.distance, x: backSwipe.x, y: backSwipe.y, velocity: "precise")
-                (nodes, listScreen) = try await waitFor(
+                (nodes, listScreen, _) = try await waitFor(
                     bundleID: Self.wechatBundleID,
                     initialScreen: listScreen,
                     dismisser: dismisser,
@@ -336,7 +338,7 @@ public struct ICtrlPhoneCollector: Sendable {
             if pageRes["moved"]?.boolValue == false || pageRes["at_end"]?.boolValue == true {
                 break
             }
-            (nodes, listScreen) = try await waitFor(
+            (nodes, listScreen, _) = try await waitFor(
                 bundleID: Self.wechatBundleID,
                 initialScreen: listScreen,
                 dismisser: dismisser,
@@ -350,19 +352,20 @@ public struct ICtrlPhoneCollector: Sendable {
 
     private func readWeChatLQTEarnings(
         walletNodes: [AccessibilityNode],
+        walletSource: String,
         screen: ScreenSize,
         dismisser: PopupDismisser,
         sourceFile: String,
         since: CalendarDay,
         until: CalendarDay
-    ) async throws -> ([CapturedEvent], [AccessibilityNode]) {
+    ) async throws -> ([CapturedEvent], [AccessibilityNode], String) {
         guard let lqtBtn = ScreenGeometry.findNode(in: walletNodes, label: "零钱通", prefix: true) else {
-            return ([], walletNodes)
+            return ([], walletNodes, walletSource)
         }
         try await tapNode(lqtBtn)
         var earnings: [CapturedEvent] = []
         do {
-            let (lqtNodes, _) = try await waitFor(
+            let (lqtNodes, _, _) = try await waitFor(
                 bundleID: Self.wechatBundleID,
                 initialScreen: screen,
                 dismisser: dismisser,
@@ -390,25 +393,40 @@ public struct ICtrlPhoneCollector: Sendable {
         } catch {
             earnings = []
         }
-        for _ in 0 ..< 4 {
-            let ns = try await readNodes(bundleID: Self.wechatBundleID, fallbackScreen: screen).nodes
-            if ScreenGeometry.findNode(in: ns, label: "账单", type: "Button") != nil {
-                return (earnings, ns)
+        // Prefer mid-screen left-edge swipe back (y = 52%) to completely avoid top notification banners;
+        // only fall back to tapping top-bar 关闭/返回 (with top-banner guard) if the screen did not change.
+        var lastSwipeSig = ""
+        for _ in 0 ..< 6 {
+            let res = try await readNodes(bundleID: Self.wechatBundleID, fallbackScreen: screen)
+            if ScreenGeometry.findNode(in: res.nodes, label: "账单", type: "Button") != nil {
+                return (earnings, res.nodes, res.rawSource)
             }
-            if let back = ScreenGeometry.findNode(in: ns, label: "关闭", type: "Button")
-                ?? ScreenGeometry.findNode(in: ns, label: "返回", type: "Button")
+            let sig = Self.nodeSignature(res.nodes)
+            if sig != lastSwipeSig {
+                lastSwipeSig = sig
+                let backSwipe = res.screen.backGestureSwipe
+                let swipeRes = try await transport.swipe(
+                    direction: "right",
+                    distance: backSwipe.distance,
+                    x: backSwipe.x,
+                    y: backSwipe.y,
+                    velocity: "precise"
+                )
+                try ICtrlBlockedGuard.check(swipeRes)
+            } else if let back = ScreenGeometry.findNode(in: res.nodes, label: "关闭", type: "Button")
+                ?? ScreenGeometry.findNode(in: res.nodes, label: "返回", type: "Button")
             {
-                try await tapNode(back)
+                try await safeTapNode(back, bundleID: Self.wechatBundleID, screen: res.screen, currentSource: res.rawSource)
             }
-            try await sleepHandler(250)
+            try await sleepHandler(280)
         }
-        let (finalWallet, _) = try await waitFor(
+        let (finalWallet, _, finalSource) = try await waitFor(
             bundleID: Self.wechatBundleID,
             initialScreen: screen,
             dismisser: dismisser,
             label: "WeChat 钱包"
         ) { ScreenGeometry.findNode(in: $0, label: "账单", type: "Button") != nil }
-        return (earnings, finalWallet)
+        return (earnings, finalWallet, finalSource)
     }
 
     // MARK: - Adaptive Low-Latency Driver Primitives
@@ -440,7 +458,7 @@ public struct ICtrlPhoneCollector: Sendable {
         fallbackScreen: ScreenSize,
         maxChildren: Int = 180,
         passiveAuthWait: Bool = false
-    ) async throws -> (nodes: [AccessibilityNode], screen: ScreenSize, biometricPending: Bool) {
+    ) async throws -> (nodes: [AccessibilityNode], screen: ScreenSize, biometricPending: Bool, rawSource: String) {
         var lastSource = ""
         var lastBiometric = false
         for _ in 0 ..< 6 {
@@ -462,12 +480,12 @@ public struct ICtrlPhoneCollector: Sendable {
             let loading = state["loading"]?.boolValue == true || source.contains("加载中")
             if !loading {
                 let detected = ScreenSize.detect(fromPageSource: source, deviceInfo: nil)
-                return (nodes, detected == .fallback ? fallbackScreen : detected, biometricPending)
+                return (nodes, detected == .fallback ? fallbackScreen : detected, biometricPending, source)
             }
             try await sleepHandler(150)
         }
         let detected = ScreenSize.detect(fromPageSource: lastSource, deviceInfo: nil)
-        return (ScreenGeometry.parseSourceNodes(lastSource, includeUnlabeled: false), detected == .fallback ? fallbackScreen : detected, lastBiometric)
+        return (ScreenGeometry.parseSourceNodes(lastSource, includeUnlabeled: false), detected == .fallback ? fallbackScreen : detected, lastBiometric, lastSource)
     }
 
     func waitFor(
@@ -480,14 +498,14 @@ public struct ICtrlPhoneCollector: Sendable {
         label: String,
         passiveAuthWait: Bool = false,
         predicate: @Sendable ([AccessibilityNode]) -> Bool
-    ) async throws -> ([AccessibilityNode], ScreenSize) {
+    ) async throws -> ([AccessibilityNode], ScreenSize, String) {
         var screen = initialScreen
         for attempt in 0 ..< max(1, tries) {
             let result = try await readNodes(bundleID: bundleID, fallbackScreen: screen, passiveAuthWait: passiveAuthWait)
             screen = result.screen
             // Never declare the target page ready or tap while a biometric prompt is still on screen.
             if !result.biometricPending, predicate(result.nodes) {
-                return (result.nodes, screen)
+                return (result.nodes, screen, result.rawSource)
             }
             if !passiveAuthWait, (attempt == 2 || attempt == 6) {
                 _ = try await dismisser.dismissVisiblePopup(screen: screen, contextLabel: label)
@@ -510,13 +528,16 @@ public struct ICtrlPhoneCollector: Sendable {
         var screen = initialScreen
         var stuckWithoutBack = 0
         var foregroundRetries = 0
+        var lastSwipeSig = ""
         for attempt in 0 ..< 20 {
             let ns: [AccessibilityNode]
             let activeScreen: ScreenSize
+            let rawSource: String
             do {
                 let res = try await readNodes(bundleID: bundleID, fallbackScreen: screen)
                 ns = res.nodes
                 activeScreen = res.screen
+                rawSource = res.rawSource
             } catch let ICtrlTransportError.rpcError(code, _) where code == -32004 && foregroundRetries < 3 {
                 foregroundRetries += 1
                 let relaunch = try await transport.launchApp(bundleID: bundleID)
@@ -530,7 +551,21 @@ public struct ICtrlPhoneCollector: Sendable {
             }
             if let back = ns.first(where: { $0.type == "Button" && Self.backLabels.contains($0.label) }) {
                 stuckWithoutBack = 0
-                try await tapNode(back)
+                let sig = Self.nodeSignature(ns)
+                if back.label != "关闭", sig != lastSwipeSig {
+                    lastSwipeSig = sig
+                    let backSwipe = activeScreen.backGestureSwipe
+                    let swipeRes = try await transport.swipe(
+                        direction: "right",
+                        distance: backSwipe.distance,
+                        x: backSwipe.x,
+                        y: backSwipe.y,
+                        velocity: "precise"
+                    )
+                    try ICtrlBlockedGuard.check(swipeRes)
+                } else {
+                    try await safeTapNode(back, bundleID: bundleID, screen: activeScreen, currentSource: rawSource)
+                }
             } else {
                 stuckWithoutBack += 1
                 // Only invoke popup dismissal when genuinely blocked (no root tab and no back button),
@@ -550,6 +585,64 @@ public struct ICtrlPhoneCollector: Sendable {
     func tapNode(_ node: AccessibilityNode) async throws {
         let res = try await transport.tap(x: node.frame.centerX, y: node.frame.centerY)
         try ICtrlBlockedGuard.check(res)
+    }
+
+    /// Taps `node` with a passive top-notification-banner guard whenever `node` sits in the top 18% banner zone
+    /// (such as WeChat Wallet's top-right 账单 or a modal 关闭 button), waiting up to ~6.5s for any banner to vanish.
+    func safeTapNode(
+        _ node: AccessibilityNode,
+        bundleID: String,
+        screen: ScreenSize,
+        currentSource: String = ""
+    ) async throws {
+        guard node.frame.centerY < screen.height * 0.18 else {
+            try await tapNode(node)
+            return
+        }
+        var appSource = currentSource
+        var activeNode = node
+        var activeScreen = screen
+        var loggedWait = false
+        for waitAttempt in 0 ..< 10 {
+            let sbSource: String
+            if let sbPayload = try? await transport.pageSource(visibleOnly: true, maxChildren: 40, bundleID: "com.apple.springboard") {
+                try ICtrlBlockedGuard.check(sbPayload)
+                sbSource = sbPayload["source"]?.stringValue ?? ""
+            } else {
+                sbSource = ""
+            }
+            let covered = PopupSafety.hasTopNotificationBanner(
+                springboardSource: sbSource,
+                appSource: appSource,
+                target: activeNode.frame,
+                screen: activeScreen
+            )
+            if !covered {
+                try await tapNode(activeNode)
+                return
+            }
+            if !loggedWait {
+                Self.trace("top notification banner detected; waiting passively before tapping '\(activeNode.label)'")
+                loggedWait = true
+            }
+            if waitAttempt == 9 {
+                throw ICtrlTransportError.blocked(
+                    reason: "ui_not_settled",
+                    message: "Top notification banner remained over '\(activeNode.label)' after waiting; refusing unsafe tap."
+                )
+            }
+            try await sleepHandler(650)
+            let refreshed = try await readNodes(bundleID: bundleID, fallbackScreen: activeScreen)
+            activeScreen = refreshed.screen
+            appSource = refreshed.rawSource
+            if let updated = ScreenGeometry.findNode(in: refreshed.nodes, label: activeNode.label, type: activeNode.type) {
+                activeNode = updated
+            }
+        }
+    }
+
+    static func nodeSignature(_ nodes: [AccessibilityNode]) -> String {
+        nodes.prefix(16).map { "\($0.type):\($0.label)" }.joined(separator: "|")
     }
 
     func adaptiveDelayMs(attempt: Int, base: UInt64, cap: UInt64) -> UInt64 {

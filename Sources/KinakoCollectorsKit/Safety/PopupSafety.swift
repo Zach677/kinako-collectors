@@ -66,9 +66,19 @@ public enum PopupSafety {
         return nil
     }
 
+    /// Non-biometric prompts that ALWAYS hard-stop even if biometric text appears alongside them.
+    public static let unconditionalHardStopTokens: Set<String> = [
+        "验证码", "图形验证码", "安全验证", "安全校验", "滑块验证", "拖动滑块", "滑块",
+        "拼图验证", "图形验证", "确认付款", "立即支付", "确认支付",
+        "captcha", "verification code", "security verification", "security check", "confirm payment",
+    ]
+
     /// Evaluates security prompts during passive biometric wait:
-    /// - Throws `.blocked(reason: "security_challenge")` immediately for ANY non-biometric prompt (including password/slider variants like "请输入登录密码").
-    /// - Returns `true` if a passive biometric prompt is currently visible (caller must keep waiting without tapping).
+    /// - Always throws `.blocked(reason: "security_challenge")` on CAPTCHA/slider/payment-confirmation prompts.
+    /// - Returns `true` (wait passively, zero taps) when a Face ID / Touch ID prompt is visible, even if the same
+    ///   lock screen also shows a fallback button such as "验证支付密码" or "使用支付密码".
+    /// - Throws `.blocked(reason: "security_challenge")` on standalone password prompts (e.g. "请输入登录密码")
+    ///   when no biometric prompt is present.
     /// - Returns `false` when the screen is clear of all auth/security prompts.
     public static func checkPassiveBiometricOrThrow(
         nodes: [AccessibilityNode],
@@ -82,20 +92,32 @@ public enum PopupSafety {
 
         let allTokens = hardStopSecurityTokens + overlaySecurityTokens
         var sawBiometric = false
+        var firstFallbackToken: String?
         for text in texts {
             let lowered = text.lowercased()
             for token in allTokens where lowered.contains(token) {
-                if passiveBiometricTokens.contains(token) {
-                    sawBiometric = true
-                } else {
+                if unconditionalHardStopTokens.contains(token) {
                     throw ICtrlTransportError.blocked(
                         reason: "security_challenge",
-                        message: "Hard stop on non-biometric security/password prompt matching '\(token)' during auth wait."
+                        message: "Hard stop on non-biometric security/payment prompt matching '\(token)' during auth wait."
                     )
+                } else if passiveBiometricTokens.contains(token) {
+                    sawBiometric = true
+                } else if firstFallbackToken == nil {
+                    firstFallbackToken = token
                 }
             }
         }
-        return sawBiometric
+        if sawBiometric {
+            return true
+        }
+        if let firstFallbackToken {
+            throw ICtrlTransportError.blocked(
+                reason: "security_challenge",
+                message: "Hard stop on non-biometric security/password prompt matching '\(firstFallbackToken)' during auth wait."
+            )
+        }
+        return false
     }
 
     public static func checkSecurityOrThrow(
@@ -163,6 +185,81 @@ public enum PopupSafety {
             return false
         }
         return true
+    }
+
+    private static let springboardBannerMarkers: [String] = [
+        "notificationshortlook", "ncnotification", "notificationbanner", "bannercontent", "bannerwindow",
+    ]
+    private static let nonBannerTypes: Set<String> = [
+        "Application", "Window", "StatusBar", "NavigationBar",
+    ]
+
+    /// Detects an active top notification banner (either an iOS SpringBoard push banner or an in-app
+    /// floating message banner such as WeChat's top banner) that could hijack a tap in the top bar zone.
+    public static func hasTopNotificationBanner(
+        springboardSource: String,
+        appSource: String,
+        target: PointRect,
+        screen: ScreenSize
+    ) -> Bool {
+        let sbLower = springboardSource.lowercased()
+        if springboardBannerMarkers.contains(where: { sbLower.contains($0) }) {
+            return true
+        }
+        if !springboardSource.isEmpty {
+            let sbNodes = ScreenGeometry.parseSourceNodes(springboardSource, includeUnlabeled: true)
+            for node in sbNodes where !nonBannerTypes.contains(node.type) {
+                let f = node.frame
+                if f.width >= screen.width * 0.65,
+                   f.height >= 54.0, f.height <= 185.0,
+                   f.y >= 4.0, f.y <= screen.height * 0.14,
+                   f.bottom >= target.y
+                {
+                    return true
+                }
+            }
+        }
+
+        // Check in-app overlay windows (`windowIndex >= 2`) or full-width floating banner buttons overlapping `target`.
+        guard !appSource.isEmpty else { return false }
+        var windowIndex = 0
+        for rawLine in appSource.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Window,") || trimmed == "Window" {
+                windowIndex += 1
+                continue
+            }
+            let lower = trimmed.lowercased()
+            if lower.contains("notificationbanner") || lower.contains("messagebanner") || lower.contains("pushbanner") {
+                return true
+            }
+            guard let node = ScreenGeometry.parseSourceNodes(line, includeUnlabeled: true).first,
+                  !nonBannerTypes.contains(node.type)
+            else {
+                continue
+            }
+            let f = node.frame
+            guard f != target,
+                  f.width >= screen.width * 0.68,
+                  f.height >= 52.0, f.height <= 180.0,
+                  f.y >= 0.0, f.y <= screen.height * 0.14,
+                  f.edgeDistance(to: target) <= 8.0
+            else {
+                continue
+            }
+            if windowIndex >= 2 {
+                return true
+            }
+            if (node.type == "Button" || node.type == "Cell"),
+               f.width >= screen.width * 0.75,
+               f.height >= 56.0, f.height <= 160.0,
+               !node.label.isEmpty
+            {
+                return true
+            }
+        }
+        return false
     }
 }
 
