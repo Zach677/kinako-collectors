@@ -554,6 +554,59 @@ class DetailedCollectorMockTests(unittest.TestCase):
         self.assertEqual(ctx.exception.reason, "security_challenge")
         self.assertEqual(sec_client.taps, 0)
 
+    def test_wait_for_passive_auth_wait_polls_without_tapping_until_face_id_clears(self) -> None:
+        from kinako_collectors.collectors.ictrl_detail_reader import _AppDriver
+        from kinako_collectors.collectors.ictrl_details import find_node
+        from kinako_collectors.collectors.ictrl_phone import dismiss_interruptions
+        from kinako_collectors.collectors.ictrl_safety import VisualTapBudget
+
+        class _FaceIDWaitClient:
+            def __init__(self) -> None:
+                self.polls = 0
+                self.taps = 0
+
+            def tap(self, **kwargs: Any) -> Dict[str, Any]:
+                self.taps += 1
+                return {"ok": True}
+
+            def page_source(self, **kwargs: Any) -> Dict[str, Any]:
+                self.polls += 1
+                if self.polls <= 3:
+                    return {
+                        "source": "\n".join([
+                            "Application, {{0.0, 0.0}, {440.0, 956.0}}",
+                            "  StaticText, label: '使用面容ID解锁', {{100.0, 300.0}, {240.0, 30.0}}",
+                            "  Button, label: '验证支付密码', {{120.0, 480.0}, {200.0, 44.0}}",
+                        ])
+                    }
+                return {
+                    "source": "\n".join([
+                        "Application, {{0.0, 0.0}, {440.0, 956.0}}",
+                        "  Button, label: '钱包', {{20.0, 200.0}, {180.0, 44.0}}",
+                    ])
+                }
+
+        client = _FaceIDWaitClient()
+        driver = _AppDriver(
+            client,  # type: ignore[arg-type]
+            bundle_id="com.tencent.xin",
+            dismiss_fn=dismiss_interruptions,
+            device_info={},
+            set_of_mark_selector=None,
+            visual_budget=VisualTapBudget(max_taps=1),
+            sleep_fn=lambda _: None,
+        )
+        nodes = driver.wait_for(
+            lambda ns: find_node(ns, "钱包", prefix=True) is not None,
+            tries=8,
+            pause=0.0,
+            label="WeChat 钱包 (waiting for Face ID)",
+            passive_auth_wait=True,
+        )
+        self.assertIsNotNone(find_node(nodes, "钱包", prefix=True))
+        self.assertEqual(client.polls, 4)
+        self.assertEqual(client.taps, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

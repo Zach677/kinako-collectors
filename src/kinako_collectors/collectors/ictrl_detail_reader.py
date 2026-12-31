@@ -117,19 +117,20 @@ class _AppDriver:
         _check_blocked(state)
         return state
 
-    def nodes(self, *, max_children: int = 300) -> List[Dict[str, Any]]:
+    def nodes(self, *, max_children: int = 300, passive_auth_wait: bool = False) -> List[Dict[str, Any]]:
         last_source = ""
         for _ in range(8):
             state = self._raw_page_source(max_children=max_children)
-            state = self.dismiss_fn(
-                self.client,
-                state,
-                device_info=self.device_info,
-                set_of_mark_selector=self.set_of_mark_selector,
-                visual_budget=self.visual_budget,
-            )
-            _check_blocked(state)
-            check_security_challenge_or_raise(state, in_overlay=False)
+            if not passive_auth_wait:
+                state = self.dismiss_fn(
+                    self.client,
+                    state,
+                    device_info=self.device_info,
+                    set_of_mark_selector=self.set_of_mark_selector,
+                    visual_budget=self.visual_budget,
+                )
+                _check_blocked(state)
+                check_security_challenge_or_raise(state, in_overlay=False)
             last_source = str(state.get("source") or "")
             if not state.get("loading") and "加载中" not in last_source:
                 return parse_source_nodes(last_source)
@@ -381,13 +382,14 @@ class _AppDriver:
         tries: int = 16,
         pause: float = 0.4,
         label: str = "expected screen",
+        passive_auth_wait: bool = False,
     ) -> List[Dict[str, Any]]:
         last_nodes: List[Dict[str, Any]] = []
         for attempt in range(max(1, tries)):
-            last_nodes = self.nodes()
+            last_nodes = self.nodes(passive_auth_wait=passive_auth_wait)
             if predicate(last_nodes):
                 return last_nodes
-            if attempt in (2, 7):
+            if not passive_auth_wait and attempt in (2, 7):
                 self.dismiss_visible_popup()
             self.sleep(pause)
         raise CollectorBlockedError("ui_not_settled", f"Timed out waiting for {label}.")
@@ -514,6 +516,7 @@ def collect_wechat_detailed(
         tries=face_tries,
         pause=1.5 if auth_wait_seconds > 0 else 0.4,
         label="WeChat 钱包 (waiting for Face ID)",
+        passive_auth_wait=auth_wait_seconds > 0,
     )
     wallet_btn = find_node(wallet_entry_nodes, "钱包", prefix=True)
     if wallet_btn is None:
