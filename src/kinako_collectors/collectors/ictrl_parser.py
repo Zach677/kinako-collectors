@@ -7,6 +7,10 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from kinako_collectors.collectors.bank_sms import resolve_yearless_timestamp
+from kinako_collectors.collectors.ictrl_details import (
+    alipay_list_amount,
+    alipay_list_rows,
+)
 from kinako_collectors.protocol import (
     CapturedEvent,
     clean,
@@ -103,6 +107,13 @@ _PAYMENT_METHOD_CUES: Tuple[str, ...] = ("银行", "储蓄卡", "信用卡", "�
 _CHROME_NOISE_EXACT: Set[str] = {
     "账单", "全部账单", "筛选", "统计", "搜索", "本月", "收支分析", "常见问题",
     "全部交易类型", "月账单", "账单明细", "交易记录", "钱包", "服务", "我的", "我",
+    "搜索交易记录", "• 搜索交易记录", "全部", "支出", "转账", "退款", "订单",
+    "+", "-", "退",
+}
+_CHROME_NOISE_CONTAINS: Tuple[str, ...] = ("搜索交易记录", "贴纸待领取", "账单统计")
+_ALIPAY_CATEGORY_TAGS: Set[str] = {
+    "餐饮美食", "䬸饮美食", "投资理财", "日用百货", "交通出行", "服饰装扮",
+    "数码电器", "生活服务", "充值缴费", "转账红包", "信用借还", "退款",
 }
 _CURRENCY_SYMBOL_MAP: Dict[str, str] = {
     "¥": "CNY", "￥": "CNY", "元": "CNY", "$": "USD", "€": "EUR", "£": "GBP",
@@ -224,6 +235,7 @@ def _is_noise_line(line: str) -> bool:
     return (
         not stripped
         or stripped in _CHROME_NOISE_EXACT
+        or any(tok in stripped for tok in _CHROME_NOISE_CONTAINS)
         or bool(_MONTH_HEADER_RE.match(stripped))
         or ("支出" in stripped and "收入" in stripped)
         or _is_empty_bill_marker(stripped)
@@ -523,6 +535,22 @@ def _parse_multiline_txns(
             if block.get("time") and block.get("amount"):
                 _flush()
             text_val = clean_preserving_quotes(line)
+            # Never stuff bare numeric amounts or single-character icon artifacts into narration/merchant.
+            if _STANDALONE_PLAIN_AMOUNT_RE.fullmatch(text_val):
+                if not block.get("amount") and default_channel == "alipay":
+                    try:
+                        block["amount"] = parse_amount(text_val, allow_negative=False)
+                        block["direction"] = "in"
+                        block["currency"] = "CNY"
+                    except ValueError:
+                        pass
+                continue
+            if len(text_val) == 1 and text_val.isdigit():
+                continue
+            if text_val in _ALIPAY_CATEGORY_TAGS:
+                if not block.get("narration"):
+                    block["narration"] = text_val
+                continue
             if not block.get("merchant"):
                 block["merchant"] = text_val
             elif not block.get("narration"):
@@ -619,6 +647,84 @@ def extract_wallet_snapshots_from_state(
     return _dedupe_events(events)
 
 
+def _parse_alipay_ocr_page(
+    ocr_items: Sequence[Dict[str, Any]],
+    *,
+    source_file: str,
+    reference_dt: datetime,
+) -> List[CapturedEvent]:
+    """Row-anchored Alipay OCR parser pairing each timestamp strictly with its own row's amount & title."""
+    items = [dict(e) for e in ocr_items if isinstance(e, dict) and ("center_y" in e or "y" in e)]
+    if not items:
+        return []
+    time_rows = alipay_list_rows(items, reference_dt.date())
+    if not time_rows:
+        return []
+
+    events: List[CapturedEvent] = []
+    for time_item, row_day in time_rows:
+        raw_amount = alipay_list_amount(items, time_item)
+        if not raw_amount:
+            continue
+        ty = float(time_item.get("center_y", time_item.get("y", 0.0)))
+        clock = str(time_item.get("label") or time_item.get("text") or "").replace(" ", "")[-5:]
+        try:
+            hh, mm = (int(part) for part in clock.split(":"))
+            ts = datetime(row_day.year, row_day.month, row_day.day, hh, mm, 0).strftime("%Y-%m-%dT%H:%M:%S")
+            amount = parse_amount(raw_amount.lstrip("+-").replace(",", ""), allow_negative=False)
+        except ValueError:
+            continue
+        direction = "out" if raw_amount.startswith("-") else "in"
+
+        row_texts: List[Tuple[float, float, str]] = []
+        for entry in items:
+            lbl = str(entry.get("label") or entry.get("text") or "").strip()
+            if not lbl or _is_noise_line(lbl) or lbl.startswith(("支出", "收入")):
+                continue
+            cy = float(entry.get("center_y", entry.get("y", 0.0)))
+            cx = float(entry.get("center_x", entry.get("x", 0.0)))
+            if abs(cy - (ty - 56.0)) >= 22.0:
+                continue
+            # Strip trailing amount if OCR merged title + amount into one box.
+            stripped = re.sub(r"\s*[+-]?[\d,]+\.\d\d\s*$", "", lbl).strip()
+            if not stripped or _is_noise_line(stripped) or (len(stripped) == 1 and stripped.isdigit()):
+                continue
+            if _STANDALONE_PLAIN_AMOUNT_RE.fullmatch(stripped):
+                continue
+            row_texts.append((round(cy / 12.0), cx, stripped))
+        row_texts.sort(key=lambda item: (item[0], item[1]))
+        merchant = row_texts[0][2] if row_texts else ""
+        if not merchant:
+            continue
+
+        # Optional category/narration line sits between title and time (`ty - 28`).
+        narration = ""
+        for entry in items:
+            lbl = str(entry.get("label") or entry.get("text") or "").strip()
+            if not lbl or _is_noise_line(lbl):
+                continue
+            cy = float(entry.get("center_y", entry.get("y", 0.0)))
+            if abs(cy - (ty - 28.0)) < 14.0 and not _STANDALONE_PLAIN_AMOUNT_RE.fullmatch(lbl):
+                narration = lbl
+                break
+
+        events.append(
+            CapturedEvent(
+                channel="alipay",
+                kind="txn",
+                time=ts,
+                amount=amount,
+                currency="CNY",
+                direction=direction,
+                merchant=clean_preserving_quotes(merchant),
+                narration=clean_preserving_quotes(narration),
+                status="success",
+                source_file=source_file,
+            )
+        )
+    return events
+
+
 def _parse_app_collection(
     payload: Dict[str, Any],
     *,
@@ -646,7 +752,21 @@ def _parse_app_collection(
                 events.extend(page_events)
                 recognized = recognized or page_recognized
 
-    lines = _extract_text_lines(payload)
+    ocr_parsed_any = False
+    if default_channel == "alipay":
+        ocr_containers: List[Dict[str, Any]] = [payload]
+        if isinstance(pages, list):
+            ocr_containers.extend(p for p in pages if isinstance(p, dict))
+        for container in ocr_containers:
+            raw_ocr = container.get("ocr_items")
+            if isinstance(raw_ocr, list) and raw_ocr:
+                anchored = _parse_alipay_ocr_page(raw_ocr, source_file=source_file, reference_dt=ref)
+                if anchored:
+                    events.extend(anchored)
+                    recognized = True
+                    ocr_parsed_any = True
+
+    lines = [] if ocr_parsed_any else _extract_text_lines(payload)
     if lines:
         has_empty_marker = any(_is_empty_bill_marker(line) for line in lines)
         balance_events, consumed = _parse_balance_lines(lines, default_wallet_channel, source_file, ref)

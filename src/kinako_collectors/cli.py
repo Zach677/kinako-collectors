@@ -147,6 +147,8 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
         runner_bundle = str(opts.get("runner_bundle_id") or "").strip() or None
         stop_after = bool(opts.get("stop_server_after_run", bool(runner_udid and runner_bundle)))
         collect_source = str(opts.get("collect_source") or "").strip() or None
+        raw_known = opts.get("known_cache_path")
+        known_path = Path(str(raw_known)).expanduser() if raw_known else None
         collector = ICtrlPhoneCollector(
             collector_name=entry.name,
             client=client,
@@ -161,8 +163,12 @@ def _collect_from_entry(entry: CollectorEntry) -> Tuple[List[CapturedEvent], Opt
             collect_source=collect_source,
             auth_wait_seconds=float(opts.get("auth_wait_seconds", 0.0)),
             unlock_wait_seconds=float(opts.get("unlock_wait_seconds", 0.0)),
+            read_details=bool(opts.get("read_details", False)),
+            read_balances=bool(opts.get("read_balances", False)),
+            lookback_days=int(opts.get("lookback_days", 2)),
+            known_cache_path=known_path,
         )
-        return collector.collect(), None
+        return collector.collect(), collector.commit_known_cache
 
     if entry.type == "simplefin":
         access_url = str(opts.get("access_url") or "").strip()

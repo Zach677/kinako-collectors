@@ -363,11 +363,38 @@ class SubprocessICtrlClient:
         *,
         visible_only: bool = True,
         max_children: int = 50,
+        bundle_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "visible_only": bool(visible_only),
+            "max_children": int(max_children),
+        }
+        if bundle_id:
+            params["bundle_id"] = str(bundle_id)
+        return self._call("page_source", params)
+
+    def swipe(
+        self,
+        *,
+        direction: str,
+        distance: int,
+        x: float,
+        y: float,
+        velocity: str = "precise",
     ) -> Dict[str, Any]:
         return self._call(
-            "page_source",
-            {"visible_only": bool(visible_only), "max_children": int(max_children)},
+            "swipe",
+            {
+                "direction": str(direction),
+                "distance": int(distance),
+                "x": float(x),
+                "y": float(y),
+                "velocity": str(velocity),
+            },
         )
+
+    def home(self) -> Dict[str, Any]:
+        return self._call("home", {})
 
     def collect(self, *, pages: int = 3, source: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"pages": int(pages)}

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from kinako_collectors.collectors.ictrl_client import (
     BLOCKED_REASONS,
@@ -16,6 +17,11 @@ from kinako_collectors.collectors.ictrl_client import (
     ensure_runner_ready,
     wait_for_unlocked_device,
 )
+from kinako_collectors.collectors.ictrl_detail_reader import (
+    collect_alipay_detailed,
+    collect_wechat_detailed,
+)
+from kinako_collectors.collectors.ictrl_details import KnownRowCache
 from kinako_collectors.collectors.ictrl_parser import (
     EMPTY_BILL_MARKERS,
     CollectorBlockedError,
@@ -521,6 +527,10 @@ class ICtrlPhoneCollector:
         collect_source: Optional[str] = None,
         auth_wait_seconds: float = 0.0,
         unlock_wait_seconds: float = 0.0,
+        read_details: bool = False,
+        read_balances: bool = False,
+        lookback_days: int = 2,
+        known_cache_path: Optional[Path] = None,
     ) -> None:
         self.collector_name = validate_collector_name(collector_name)
         self.client = client
@@ -539,6 +549,14 @@ class ICtrlPhoneCollector:
         self.collect_source = (collect_source or "").strip() or None
         self.auth_wait_seconds = max(0.0, float(auth_wait_seconds))
         self.unlock_wait_seconds = max(0.0, float(unlock_wait_seconds))
+        self.read_details = bool(read_details)
+        self.read_balances = bool(read_balances)
+        self.lookback_days = max(1, int(lookback_days))
+        self.known_cache = KnownRowCache(known_cache_path)
+
+    def commit_known_cache(self) -> None:
+        """Persists staged bill-detail fingerprints after delivery succeeds."""
+        self.known_cache.commit()
 
     def preflight(self) -> Dict[str, Any]:
         return wait_for_unlocked_device(
@@ -564,6 +582,46 @@ class ICtrlPhoneCollector:
                     bundle_id, parser, nav_steps = ALIPAY_BUNDLE_ID, parse_alipay_collection, ALIPAY_NAVIGATION_STEPS
                 else:
                     raise ValueError(f"Unsupported iCTRL app target: {app!r}")
+
+                if (self.read_details or self.read_balances) and self.navigate:
+                    if app == "wechat":
+                        detailed = collect_wechat_detailed(
+                            self.client,
+                            collector_name=self.collector_name,
+                            bundle_id=bundle_id,
+                            read_details=self.read_details,
+                            read_balances=self.read_balances,
+                            lookback_days=self.lookback_days,
+                            max_pages=self.pages,
+                            auth_wait_seconds=self.auth_wait_seconds,
+                            known_cache=self.known_cache,
+                            dismiss_fn=dismiss_interruptions,
+                            device_info=device_info,
+                            set_of_mark_selector=self.set_of_mark_selector,
+                            visual_budget=visual_budget,
+                            reference_dt=self.reference_dt,
+                        )
+                    else:
+                        detailed = collect_alipay_detailed(
+                            self.client,
+                            collector_name=self.collector_name,
+                            bundle_id=bundle_id,
+                            read_details=self.read_details,
+                            read_balances=self.read_balances,
+                            lookback_days=self.lookback_days,
+                            max_pages=self.pages,
+                            known_cache=self.known_cache,
+                            dismiss_fn=dismiss_interruptions,
+                            device_info=device_info,
+                            set_of_mark_selector=self.set_of_mark_selector,
+                            visual_budget=visual_budget,
+                            reference_dt=self.reference_dt,
+                        )
+                    for event in detailed:
+                        if event.id not in seen_ids:
+                            seen_ids.add(event.id)
+                            all_events.append(event)
+                    continue
 
                 launch_res = self.client.launch_app(bundle_id)
                 _check_blocked(launch_res)
@@ -640,6 +698,11 @@ class ICtrlPhoneCollector:
                     if event.id not in seen_ids:
                         seen_ids.add(event.id)
                         all_events.append(event)
+            if (self.read_details or self.read_balances) and hasattr(self.client, "home"):
+                try:
+                    self.client.home()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
             return all_events
         finally:
             if self.stop_server_after_run and hasattr(self.client, "stop_server"):
