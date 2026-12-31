@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
@@ -26,8 +27,9 @@ MAX_ASPECT_RATIO = 2.0
 MAX_SOM_CANDIDATES = 9
 
 SAFE_DISMISS_LABELS: Tuple[str, ...] = (
-    "关闭", "取消", "跳过", "暂不", "稍后再说", "以后再说",
-    "知道了", "残忍拒绝", "Dismiss", "Close", "Not Now", "Cancel",
+    "关闭", "取消", "跳过", "跳过广告", "暂不", "暂不需要", "稍后再说", "以后再说",
+    "下次再说", "不再提示", "知道了", "我知道了", "残忍拒绝",
+    "Dismiss", "Close", "Not Now", "Cancel",
 )
 
 SAFE_DISMISS_EXACT: FrozenSet[str] = frozenset(label.strip().lower() for label in SAFE_DISMISS_LABELS)
@@ -241,6 +243,17 @@ def extract_screen_bounds(
         )
         if w is not None and h is not None and w > 0.0 and h > 0.0:
             return w, h
+    if isinstance(state, dict) and isinstance(state.get("source"), str):
+        app_match = re.search(
+            r"^\s*Application,.*\{\{[\d.-]+,\s*[\d.-]+\},\s*\{([\d.]+),\s*([\d.]+)\}\}",
+            state["source"],
+            flags=re.MULTILINE,
+        )
+        if app_match:
+            w = _finite_float(float(app_match.group(1)))
+            h = _finite_float(float(app_match.group(2)))
+            if w is not None and h is not None and w > 0.0 and h > 0.0:
+                return w, h
     return None
 
 

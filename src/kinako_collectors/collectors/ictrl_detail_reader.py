@@ -36,15 +36,36 @@ from kinako_collectors.collectors.ictrl_details import (
 )
 from kinako_collectors.collectors.ictrl_parser import CollectorBlockedError
 from kinako_collectors.collectors.ictrl_safety import (
+    BOTTOM_SYSTEM_BAR_PT,
+    MAX_PRE_TAP_SHIFT_PT,
+    MIN_ASPECT_RATIO,
+    MAX_ASPECT_RATIO,
+    MIN_CLOSE_ICON_PT,
     SetOfMarkSelector,
+    TOP_SYSTEM_BAR_PT,
     VisualTapBudget,
+    Frame,
     check_security_challenge_or_raise,
+    extract_screen_bounds,
+    is_forbidden_label,
+    is_safe_dismiss_label,
+    passes_frame_safety,
+    passes_point_safety,
 )
 from kinako_collectors.protocol import CapturedEvent, parse_amount, validate_collector_name
 
 _BACK_LABELS: Tuple[str, ...] = ("返回", "关闭", "Back")
 _ALIPAY_LIST_SWIPE = {"direction": "up", "distance": 300, "x": 220.0, "y": 600.0, "velocity": "precise"}
 _ALIPAY_LIST_REFRESH = {"direction": "down", "distance": 300, "x": 220.0, "y": 350.0, "velocity": "precise"}
+_PROMO_OVERLAY_CUES: Tuple[str, ...] = (
+    "立即领取", "去看看", "立即开通", "同意并开通", "免费领", "限时",
+    "红包", "优惠券", "专享", "去使用", "立即体验", "立即查看", "领福利",
+    "残忍拒绝", "以后再说", "暂不需要", "跳过广告",
+)
+_REAL_ICON_CLOSE_LABELS: Tuple[str, ...] = (
+    "", "×", "✕", "✖", "x", "close", "icon_close", "ic_close", "btn_close", "close_icon", "关闭图标",
+)
+_DETAIL_MAX_PAGES_FLOOR = 12
 
 
 def _make_wallet_snapshot(channel: str, timestamp: str, balance: str, source_file: str) -> CapturedEvent:
@@ -84,18 +105,22 @@ class _AppDriver:
         self.visual_budget = visual_budget
         self.sleep = sleep_fn
 
+    def _raw_page_source(self, *, max_children: int = 300) -> Dict[str, Any]:
+        try:
+            state = self.client.page_source(
+                visible_only=True,
+                max_children=max_children,
+                bundle_id=self.bundle_id,  # type: ignore[call-arg]
+            )
+        except TypeError:
+            state = self.client.page_source(visible_only=True, max_children=max_children)
+        _check_blocked(state)
+        return state
+
     def nodes(self, *, max_children: int = 300) -> List[Dict[str, Any]]:
         last_source = ""
         for _ in range(8):
-            try:
-                state = self.client.page_source(
-                    visible_only=True,
-                    max_children=max_children,
-                    bundle_id=self.bundle_id,  # type: ignore[call-arg]
-                )
-            except TypeError:
-                state = self.client.page_source(visible_only=True, max_children=max_children)
-            _check_blocked(state)
+            state = self._raw_page_source(max_children=max_children)
             state = self.dismiss_fn(
                 self.client,
                 state,
@@ -110,6 +135,207 @@ class _AppDriver:
                 return parse_source_nodes(last_source)
             self.sleep(0.3)
         return parse_source_nodes(last_source)
+
+    def _screen_size(self, state: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+        bounds = extract_screen_bounds(state, self.device_info)
+        if bounds is not None:
+            return bounds
+        return 440.0, 956.0
+
+    @staticmethod
+    def _forbidden_frames(
+        nodes: Sequence[Dict[str, Any]],
+        ocr_items: Sequence[Dict[str, Any]],
+    ) -> List[Tuple[str, Frame]]:
+        out: List[Tuple[str, Frame]] = []
+        for n in nodes:
+            lbl = str(n.get("label") or "").strip()
+            if not lbl or not is_forbidden_label(lbl):
+                continue
+            w = float(n.get("w", 0.0))
+            h = float(n.get("h", 0.0))
+            if w > 0.0 and h > 0.0:
+                out.append((lbl, Frame(x=float(n["x"]), y=float(n["y"]), width=w, height=h)))
+        for item in ocr_items:
+            lbl = str(item.get("label") or item.get("text") or "").strip()
+            if not lbl or not is_forbidden_label(lbl):
+                continue
+            cx = float(item.get("center_x", item.get("x", 0.0)))
+            cy = float(item.get("center_y", item.get("y", 0.0)))
+            w = float(item.get("w", item.get("width", 48.0))) or 48.0
+            h = float(item.get("h", item.get("height", 24.0))) or 24.0
+            out.append((lbl, Frame(x=cx - w / 2.0, y=cy - h / 2.0, width=w, height=h)))
+        return out
+
+    @staticmethod
+    def _node_frame(node: Dict[str, Any]) -> Optional[Frame]:
+        w = float(node.get("w", 0.0))
+        h = float(node.get("h", 0.0))
+        if w <= 0.0 or h <= 0.0:
+            return None
+        return Frame(x=float(node.get("x", 0.0)), y=float(node.get("y", 0.0)), width=w, height=h)
+
+    def dismiss_visible_popup(self, *, ocr_items: Optional[Sequence[Dict[str, Any]]] = None) -> bool:
+        """Dismisses a real iCTRL accessibility/OCR promo modal with pre-tap stability and safety checks."""
+        state1 = self._raw_page_source(max_children=300)
+        ocr1 = list(ocr_items) if ocr_items is not None else self.ocr()
+        check_security_challenge_or_raise(state1, in_overlay=True)
+        check_security_challenge_or_raise({"items": ocr1}, in_overlay=True)
+
+        screen_w, screen_h = self._screen_size(state1)
+        nodes1 = parse_source_nodes(str(state1.get("source") or ""))
+        bad_frames = self._forbidden_frames(nodes1, ocr1)
+
+        # Tier 1A: real XCTest accessibility node with exact safe dismiss label below the system bar.
+        def _find_safe_node(ns: Sequence[Dict[str, Any]], bad: Sequence[Tuple[str, Frame]]) -> Optional[Tuple[str, Frame]]:
+            for n in ns:
+                lbl = str(n.get("label") or "").strip()
+                if not is_safe_dismiss_label(lbl):
+                    continue
+                frame = self._node_frame(n)
+                if frame is None:
+                    continue
+                if passes_frame_safety(
+                    frame,
+                    screen_width=screen_w,
+                    screen_height=screen_h,
+                    forbidden_frames=bad,
+                ):
+                    return lbl, frame
+            return None
+
+        hit1 = _find_safe_node(nodes1, bad_frames)
+        if hit1 is not None:
+            lbl1, frame1 = hit1
+            state2 = self._raw_page_source(max_children=300)
+            check_security_challenge_or_raise(state2, in_overlay=True)
+            nodes2 = parse_source_nodes(str(state2.get("source") or ""))
+            bad2 = self._forbidden_frames(nodes2, ocr1)
+            for n2 in nodes2:
+                if str(n2.get("label") or "").strip() != lbl1:
+                    continue
+                frame2 = self._node_frame(n2)
+                if (
+                    frame2 is not None
+                    and frame1.max_delta(frame2) <= MAX_PRE_TAP_SHIFT_PT
+                    and passes_frame_safety(
+                        frame2,
+                        screen_width=screen_w,
+                        screen_height=screen_h,
+                        forbidden_frames=bad2,
+                    )
+                ):
+                    self.tap_point(frame2.center_x, frame2.center_y)
+                    self.sleep(0.6)
+                    return True
+            return False
+
+        # Tier 1B: OCR safe-dismiss text for WebView/AntUI modals without XCTest button labels.
+        def _find_safe_ocr(items: Sequence[Dict[str, Any]], bad: Sequence[Tuple[str, Frame]]) -> Optional[Tuple[str, float, float]]:
+            for item in items:
+                lbl = str(item.get("label") or item.get("text") or "").strip()
+                if not is_safe_dismiss_label(lbl):
+                    continue
+                cx = float(item.get("center_x", item.get("x", 0.0)))
+                cy = float(item.get("center_y", item.get("y", 0.0)))
+                if cy < max(TOP_SYSTEM_BAR_PT, 110.0):
+                    continue
+                if passes_point_safety(
+                    cx,
+                    cy,
+                    screen_width=screen_w,
+                    screen_height=screen_h,
+                    forbidden_frames=bad,
+                ):
+                    return lbl, cx, cy
+            return None
+
+        ocr_hit = _find_safe_ocr(ocr1, bad_frames)
+        if ocr_hit is not None:
+            lbl1, cx1, cy1 = ocr_hit
+            ocr2 = self.ocr()
+            check_security_challenge_or_raise({"items": ocr2}, in_overlay=True)
+            bad2 = self._forbidden_frames(nodes1, ocr2)
+            for item2 in ocr2:
+                if str(item2.get("label") or item2.get("text") or "").strip() != lbl1:
+                    continue
+                cx2 = float(item2.get("center_x", item2.get("x", 0.0)))
+                cy2 = float(item2.get("center_y", item2.get("y", 0.0)))
+                if (
+                    abs(cx2 - cx1) <= MAX_PRE_TAP_SHIFT_PT
+                    and abs(cy2 - cy1) <= MAX_PRE_TAP_SHIFT_PT
+                    and passes_point_safety(
+                        cx2,
+                        cy2,
+                        screen_width=screen_w,
+                        screen_height=screen_h,
+                        forbidden_frames=bad2,
+                    )
+                ):
+                    self.tap_point(cx2, cy2)
+                    self.sleep(0.6)
+                    return True
+            return False
+
+        # Tier 2: promo-cued unambiguous close icon (`×` / unlabeled `16-56pt` button at bottom-center or top-right).
+        combined_text = " ".join([
+            *(str(n.get("label") or "") for n in nodes1),
+            *(str(i.get("label") or i.get("text") or "") for i in ocr1),
+        ])
+        if not any(cue in combined_text for cue in _PROMO_OVERLAY_CUES):
+            return False
+
+        def _icon_candidates(ns: Sequence[Dict[str, Any]], bad: Sequence[Tuple[str, Frame]]) -> List[Frame]:
+            found: List[Frame] = []
+            for n in ns:
+                if n.get("type") not in ("Button", "Image"):
+                    continue
+                lbl = str(n.get("label") or "").strip().lower()
+                if lbl not in _REAL_ICON_CLOSE_LABELS:
+                    continue
+                if n.get("type") == "Image" and not lbl:
+                    continue
+                frame = self._node_frame(n)
+                if frame is None:
+                    continue
+                if not (MIN_CLOSE_ICON_PT <= frame.width <= 56.0 and MIN_CLOSE_ICON_PT <= frame.height <= 56.0):
+                    continue
+                aspect = frame.width / frame.height
+                if not (MIN_ASPECT_RATIO <= aspect <= MAX_ASPECT_RATIO):
+                    continue
+                if not passes_frame_safety(
+                    frame,
+                    screen_width=screen_w,
+                    screen_height=screen_h,
+                    forbidden_frames=bad,
+                ):
+                    continue
+                in_bottom_center = (
+                    abs(frame.center_x - screen_w / 2.0) <= 56.0
+                    and screen_h * 0.52 <= frame.center_y <= (screen_h - BOTTOM_SYSTEM_BAR_PT)
+                )
+                in_top_right = (
+                    frame.center_x >= screen_w * 0.62
+                    and max(TOP_SYSTEM_BAR_PT, 110.0) <= frame.center_y <= screen_h * 0.42
+                )
+                if in_bottom_center or in_top_right:
+                    found.append(frame)
+            return found
+
+        cands1 = _icon_candidates(nodes1, bad_frames)
+        if len(cands1) != 1:
+            return False
+        frame1 = cands1[0]
+        state2 = self._raw_page_source(max_children=300)
+        check_security_challenge_or_raise(state2, in_overlay=True)
+        nodes2 = parse_source_nodes(str(state2.get("source") or ""))
+        bad2 = self._forbidden_frames(nodes2, ocr1)
+        cands2 = _icon_candidates(nodes2, bad2)
+        if len(cands2) == 1 and frame1.max_delta(cands2[0]) <= MAX_PRE_TAP_SHIFT_PT:
+            self.tap_point(cands2[0].center_x, cands2[0].center_y)
+            self.sleep(0.6)
+            return True
+        return False
 
     def ocr(self) -> List[Dict[str, Any]]:
         res = self.client.screen_text()  # type: ignore[attr-defined]
@@ -157,20 +383,24 @@ class _AppDriver:
         label: str = "expected screen",
     ) -> List[Dict[str, Any]]:
         last_nodes: List[Dict[str, Any]] = []
-        for _ in range(max(1, tries)):
+        for attempt in range(max(1, tries)):
             last_nodes = self.nodes()
             if predicate(last_nodes):
                 return last_nodes
+            if attempt in (2, 7):
+                self.dismiss_visible_popup()
             self.sleep(pause)
         raise CollectorBlockedError("ui_not_settled", f"Timed out waiting for {label}.")
 
     def open_root(self, root_tab: str) -> List[Dict[str, Any]]:
         res = self.client.launch_app(self.bundle_id)
         _check_blocked(res)
-        for _ in range(25):
+        for attempt in range(25):
             nodes = self.nodes()
             if find_node(nodes, root_tab, "Button") is not None:
                 return nodes
+            if attempt in (1, 4) and self.dismiss_visible_popup():
+                continue
             back = next(
                 (n for n in nodes if n.get("type") == "Button" and n.get("label") in _BACK_LABELS),
                 None,
@@ -408,7 +638,8 @@ def collect_wechat_detailed(
                 events.append(ev)
             continue
 
-        if any(r["date"] < since for _, r in visible_rows) or pages_scrolled >= max(1, max_pages):
+        effective_max_pages = max(max_pages, _DETAIL_MAX_PAGES_FLOOR) if read_details else max(1, max_pages)
+        if any(r["date"] < since for _, r in visible_rows) or pages_scrolled >= effective_max_pages:
             break
         page_res = driver.page_down()
         pages_scrolled += 1
@@ -435,13 +666,17 @@ def _read_alipay_balance_page(
     driver: _AppDriver,
     reader: Callable[[List[Dict[str, Any]]], Tuple[Any, ...]],
     *,
-    tries: int = 12,
+    tries: int = 14,
 ) -> Tuple[Any, ...]:
     values: Tuple[Any, ...] = (None,)
-    for _ in range(max(1, tries)):
-        values = reader(driver.ocr())
+    for attempt in range(max(1, tries)):
+        items = driver.ocr()
+        values = reader(items)
         if all(v is not None for v in values):
             return values
+        if attempt in (1, 4, 8):
+            if driver.dismiss_visible_popup(ocr_items=items):
+                continue
         driver.sleep(0.4)
     return values
 
@@ -477,14 +712,21 @@ def _read_alipay_balances(driver: _AppDriver, *, ts_str: str, source_file: str) 
 
     # 2. 花呗 (total - available -> signed negative liability balance)
     hb_btn = find_node(mine_nodes, "花呗, ", "Button", prefix=True) or find_node(mine_nodes, "花呗", "Button")
+    if hb_btn is None:
+        driver.swipe(direction="up", distance=220, x=220.0, y=680.0, velocity="precise")
+        driver.sleep(0.4)
+        mine_nodes = driver.nodes()
+        hb_btn = find_node(mine_nodes, "花呗, ", "Button", prefix=True) or find_node(mine_nodes, "花呗", "Button")
     if hb_btn is not None:
         driver.tap_node(hb_btn)
+        driver.sleep(0.6)
         (limit_item,) = _read_alipay_balance_page(driver, lambda items: (ocr_item_below(items, "我的额度"),))
         if isinstance(limit_item, dict):
             driver.tap_point(
                 float(limit_item.get("center_x", limit_item.get("x", 0.0))),
                 float(limit_item.get("center_y", limit_item.get("y", 0.0))),
             )
+            driver.sleep(0.5)
             available, total = _read_alipay_balance_page(
                 driver,
                 lambda items: (ocr_amount_below(items, "可用额度"), ocr_tagged_amount(items, "总计额度")),
@@ -515,6 +757,14 @@ def _read_alipay_detail(driver: _AppDriver, *, source_file: str) -> CapturedEven
         driver.sleep(0.4)
         nodes = driver.nodes()
     ocr_items = driver.ocr() if find_node(nodes, "订单号") is None else []
+    if find_node(nodes, "订单号") is None and not any(
+        str(i.get("label") or i.get("text") or "").replace(" ", "") == "订单号" for i in ocr_items
+    ):
+        driver.swipe(direction="up", distance=250, x=220.0, y=700.0, velocity="precise")
+        driver.sleep(0.4)
+        nodes = driver.nodes()
+        if find_node(nodes, "订单号") is None:
+            ocr_items = driver.ocr()
     return parse_alipay_detail_event(top_nodes, nodes, ocr_items, source_file=source_file)
 
 
@@ -671,7 +921,8 @@ def collect_alipay_detailed(
                 events.append(ev)
             continue
 
-        if any(day < since for _, day in time_rows) or pages_scrolled >= max(1, max_pages):
+        effective_max_pages = max(max_pages, _DETAIL_MAX_PAGES_FLOOR) if read_details else max(1, max_pages)
+        if any(day < since for _, day in time_rows) or pages_scrolled >= effective_max_pages:
             break
         driver.swipe(**_ALIPAY_LIST_SWIPE)
         pages_scrolled += 1

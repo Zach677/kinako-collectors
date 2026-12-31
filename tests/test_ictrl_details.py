@@ -5,11 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime
 from pathlib import Path
 import tempfile
+from typing import Any, Dict, List, Optional, Tuple
 import unittest
 
 from kinako_collectors.collectors.ictrl_details import (
     KnownRowCache,
     ListTracker,
+    alipay_list_rows,
     make_huabei_snapshot,
     ocr_amount_below,
     ocr_tagged_amount,
@@ -94,7 +96,7 @@ class DetailAndBalanceParserTests(unittest.TestCase):
             "StaticText, label: '支付时间', {{20.0, 260.0}, {60.0, 20.0}}",
             "StaticText, label: '2026年12月30日 09:15:42', {{140.0, 260.0}, {180.0, 20.0}}",
             "StaticText, label: '支付方式', {{20.0, 290.0}, {60.0, 20.0}}",
-            "StaticText, label: '工商银行储蓄卡(2980)', {{140.0, 290.0}, {180.0, 20.0}}",
+            "StaticText, label: '工商银行储蓄卡(1234)', {{140.0, 290.0}, {180.0, 20.0}}",
             "StaticText, label: '交易单号', {{20.0, 320.0}, {60.0, 20.0}}",
             "StaticText, label: '4200002026123000000001', {{140.0, 320.0}, {220.0, 20.0}}",
         ])
@@ -102,7 +104,7 @@ class DetailAndBalanceParserTests(unittest.TestCase):
         ev = parse_wechat_detail_event(row, fields, source_file="events/mac-ictrl.jsonl")
         self.assertEqual(ev.merchant, "Harbor Coffee")
         self.assertEqual(ev.narration, "拿铁大杯")
-        self.assertEqual(ev.payment_method, "工商银行储蓄卡(2980)")
+        self.assertEqual(ev.payment_method, "工商银行储蓄卡(1234)")
         self.assertEqual(ev.time, "2026-12-30T09:15:42")
         self.assertEqual(ev.trade_no, "4200002026123000000001")
 
@@ -347,6 +349,210 @@ class DetailedCollectorMockTests(unittest.TestCase):
             events2 = collector2.collect()
             self.assertEqual(client2.detail_taps, 0)
             self.assertTrue(any(ev.kind == "snapshot" and ev.channel == "wechat-wallet" for ev in events2))
+
+    def test_alipay_list_rows_ignores_lower_floating_cards_with_income_expense_text(self) -> None:
+        today = date(2026, 12, 31)
+        items = [
+            {"label": "支出 ¥1,200.00 收入 ¥300.00", "center_x": 140, "center_y": 230},
+            {"label": "昨天 03:04", "center_x": 110, "center_y": 330},
+            {"label": "昨天 00:07", "center_x": 110, "center_y": 420},
+            {"label": "12-29 23:54", "center_x": 110, "center_y": 510},
+            {"label": "支出动态卡片", "center_x": 200, "center_y": 760},
+        ]
+        rows = alipay_list_rows(items, today)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([r[0]["label"] for r in rows], ["昨天 03:04", "昨天 00:07", "12-29 23:54"])
+
+    def test_alipay_huabei_and_yuebao_dismiss_real_promo_popups_safely(self) -> None:
+        from kinako_collectors.collectors.ictrl_detail_reader import collect_alipay_detailed
+        from kinako_collectors.collectors.ictrl_phone import dismiss_interruptions
+        from kinako_collectors.collectors.ictrl_safety import VisualTapBudget
+
+        class _AlipayPopupClient:
+            def __init__(self) -> None:
+                self.screen = "root"
+                self.yb_popup = True
+                self.hb_popup = True
+                self.taps: List[Tuple[float, float]] = []
+
+            def launch_app(self, bundle_id: str) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def tap(self, *, ref: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None) -> Dict[str, Any]:
+                assert x is not None and y is not None
+                self.taps.append((x, y))
+                if self.screen == "root" and y > 850:
+                    self.screen = "mine"
+                elif self.screen == "mine" and 180 <= y <= 230:
+                    self.screen = "balance"
+                elif self.screen == "mine" and 260 <= y <= 310:
+                    self.screen = "yuebao"
+                elif self.screen == "mine" and 340 <= y <= 390:
+                    self.screen = "huabei"
+                elif self.screen == "mine" and 420 <= y <= 470:
+                    self.screen = "bills"
+                elif self.screen == "yuebao" and self.yb_popup and 620 <= y <= 680:
+                    self.yb_popup = False
+                elif self.screen == "huabei" and self.hb_popup and 700 <= y <= 760:
+                    self.hb_popup = False
+                elif self.screen == "huabei" and not self.hb_popup and 320 <= y <= 380:
+                    self.screen = "huabei_limit"
+                elif y < 90:
+                    self.screen = "mine"
+                return {"ok": True}
+
+            def swipe(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def page_source(self, *, visible_only: bool = True, max_children: int = 300, bundle_id: Optional[str] = None) -> Dict[str, Any]:
+                header = "Application, {{0.0, 0.0}, {440.0, 956.0}}\n"
+                if self.screen == "root":
+                    return {"source": header + "  Button, label: '我的', {{350.0, 880.0}, {80.0, 44.0}}"}
+                if self.screen == "mine":
+                    return {
+                        "source": header + "\n".join([
+                            "  Button, label: '余额, ', {{20.0, 185.0}, {360.0, 40.0}}",
+                            "  Button, label: '余额宝, ', {{20.0, 265.0}, {360.0, 40.0}}",
+                            "  Button, label: '花呗, ', {{20.0, 345.0}, {360.0, 40.0}}",
+                            "  Button, label: '账单, ', {{20.0, 425.0}, {360.0, 40.0}}",
+                        ])
+                    }
+                if self.screen == "yuebao" and self.yb_popup:
+                    return {
+                        "source": header + "\n".join([
+                            "  Button, label: '返回', {{10.0, 50.0}, {40.0, 32.0}}",
+                            "  StaticText, label: '限时领红包', {{100.0, 300.0}, {240.0, 30.0}}",
+                            "  Button, label: '立即领取', {{100.0, 520.0}, {240.0, 44.0}}",
+                            "  Button, label: '我知道了', {{140.0, 630.0}, {160.0, 40.0}}",
+                        ])
+                    }
+                if self.screen == "huabei" and self.hb_popup:
+                    return {
+                        "source": header + "\n".join([
+                            "  Button, label: '返回', {{10.0, 50.0}, {40.0, 32.0}}",
+                            "  StaticText, label: '专享升级额度', {{100.0, 300.0}, {240.0, 30.0}}",
+                            "  Button, label: '立即开通', {{100.0, 540.0}, {240.0, 44.0}}",
+                            "  Button, label: '×', {{202.0, 712.0}, {36.0, 36.0}}",
+                        ])
+                    }
+                return {"source": header + "  Button, label: '返回', {{10.0, 50.0}, {40.0, 32.0}}"}
+
+            def screen_text(self) -> Dict[str, Any]:
+                if self.screen == "balance":
+                    return {"items": [
+                        {"label": "可用余额", "center_x": 120, "center_y": 200},
+                        {"label": "10.00", "center_x": 120, "center_y": 240},
+                    ]}
+                if self.screen == "yuebao":
+                    if self.yb_popup:
+                        return {"items": [{"label": "限时领红包", "center_x": 220, "center_y": 315}]}
+                    return {"items": [{"label": "可用 5.00 攒着 20.00", "center_x": 180, "center_y": 300}]}
+                if self.screen == "huabei":
+                    if self.hb_popup:
+                        return {"items": [{"label": "专享升级额度", "center_x": 220, "center_y": 315}]}
+                    return {"items": [
+                        {"label": "我的额度", "center_x": 140, "center_y": 300},
+                        {"label": "800.00", "center_x": 140, "center_y": 345},
+                    ]}
+                if self.screen == "huabei_limit":
+                    return {"items": [
+                        {"label": "可用额度", "center_x": 140, "center_y": 220},
+                        {"label": "800.00", "center_x": 140, "center_y": 260},
+                        {"label": "总计额度 1,000.00", "center_x": 140, "center_y": 320},
+                    ]}
+                if self.screen == "bills":
+                    return {"items": [
+                        {"label": "搜索交易记录", "center_x": 200, "center_y": 110},
+                        {"label": "12-20 10:00", "center_x": 110, "center_y": 360},
+                    ]}
+                return {"items": []}
+
+        client = _AlipayPopupClient()
+        events = collect_alipay_detailed(
+            client,  # type: ignore[arg-type]
+            collector_name="mac-ictrl",
+            bundle_id="com.alipay.iphoneclient",
+            read_details=False,
+            read_balances=True,
+            lookback_days=2,
+            max_pages=2,
+            known_cache=KnownRowCache(None),
+            dismiss_fn=dismiss_interruptions,
+            device_info={},
+            set_of_mark_selector=None,
+            visual_budget=VisualTapBudget(max_taps=1),
+            reference_dt=datetime(2026, 12, 31, 14, 30, 0),
+            sleep_fn=lambda _: None,
+        )
+        by_ch = {ev.channel: ev.balance_after for ev in events if ev.kind == "snapshot"}
+        self.assertEqual(by_ch["alipay-balance"], "15.00")
+        self.assertEqual(by_ch["alipay-yuebao"], "20.00")
+        self.assertEqual(by_ch["alipay-huabei"], "-200.00")
+        self.assertFalse(client.yb_popup)
+        self.assertFalse(client.hb_popup)
+
+    def test_real_popup_dismisser_refuses_near_forbidden_and_hard_stops_on_security(self) -> None:
+        from kinako_collectors.collectors.ictrl_detail_reader import _AppDriver
+        from kinako_collectors.collectors.ictrl_parser import CollectorBlockedError
+        from kinako_collectors.collectors.ictrl_phone import dismiss_interruptions
+        from kinako_collectors.collectors.ictrl_safety import VisualTapBudget
+
+        class _NearForbiddenClient:
+            def __init__(self, source: str) -> None:
+                self.source = source
+                self.taps = 0
+
+            def tap(self, **kwargs: Any) -> Dict[str, Any]:
+                self.taps += 1
+                return {"ok": True}
+
+            def page_source(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"source": self.source}
+
+            def screen_text(self) -> Dict[str, Any]:
+                return {"items": []}
+
+        # 1. Close button only 10pt below forbidden button (< 24pt clearance) -> MUST refuse.
+        near_client = _NearForbiddenClient(
+            "\n".join([
+                "Application, {{0.0, 0.0}, {440.0, 956.0}}",
+                "  Button, label: '立即开通', {{100.0, 500.0}, {240.0, 44.0}}",
+                "  Button, label: '关闭', {{180.0, 554.0}, {80.0, 36.0}}",
+            ])
+        )
+        driver = _AppDriver(
+            near_client,  # type: ignore[arg-type]
+            bundle_id="com.alipay.iphoneclient",
+            dismiss_fn=dismiss_interruptions,
+            device_info={},
+            set_of_mark_selector=None,
+            visual_budget=VisualTapBudget(max_taps=1),
+            sleep_fn=lambda _: None,
+        )
+        self.assertFalse(driver.dismiss_visible_popup())
+        self.assertEqual(near_client.taps, 0)
+
+        # 2. Security challenge present -> MUST hard-stop without tapping.
+        sec_client = _NearForbiddenClient(
+            "\n".join([
+                "Application, {{0.0, 0.0}, {440.0, 956.0}}",
+                "  StaticText, label: '安全验证', {{100.0, 300.0}, {200.0, 30.0}}",
+                "  Button, label: '关闭', {{180.0, 650.0}, {80.0, 36.0}}",
+            ])
+        )
+        sec_driver = _AppDriver(
+            sec_client,  # type: ignore[arg-type]
+            bundle_id="com.alipay.iphoneclient",
+            dismiss_fn=dismiss_interruptions,
+            device_info={},
+            set_of_mark_selector=None,
+            visual_budget=VisualTapBudget(max_taps=1),
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(CollectorBlockedError) as ctx:
+            sec_driver.dismiss_visible_popup()
+        self.assertEqual(ctx.exception.reason, "security_challenge")
+        self.assertEqual(sec_client.taps, 0)
 
 
 if __name__ == "__main__":

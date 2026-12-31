@@ -302,7 +302,8 @@ def alipay_list_rows(
     summary_ys = [
         float(i.get("center_y", i.get("y", 0.0)))
         for i in items
-        if str(i.get("label") or i.get("text") or "").lstrip().startswith(("支出", "收入"))
+        if float(i.get("center_y", i.get("y", 0.0))) < 340.0
+        and str(i.get("label") or i.get("text") or "").lstrip().startswith(("支出", "收入"))
     ]
     top_y = max(summary_ys, default=160.0) + 75.0
     out: List[Tuple[Dict[str, Any], date]] = []
@@ -410,6 +411,21 @@ def parse_alipay_detail_event(
         trade_no = f"{trade_no}_{suffix}"
 
     time_raw = fields.get("支付时间") or fields.get("创建时间") or ""
+    narration = (
+        fields.get("商品说明")
+        or fields.get("还款到")
+        or fields.get("转出说明")
+        or fields.get("交易说明")
+        or ""
+    )
+    payment_method = (
+        fields.get("付款方式")
+        or fields.get("退款方式")
+        or fields.get("收款方式")
+        or fields.get("转出方式")
+        or fields.get("提现银行")
+        or ""
+    )
     return CapturedEvent(
         channel="alipay",
         kind="txn",
@@ -418,8 +434,8 @@ def parse_alipay_detail_event(
         currency="CNY",
         direction=direction,
         merchant=clean_preserving_quotes(title),
-        narration=clean_preserving_quotes(fields.get("商品说明") or fields.get("还款到") or ""),
-        payment_method=clean_preserving_quotes(fields.get("付款方式") or fields.get("退款方式") or ""),
+        narration=clean_preserving_quotes(narration),
+        payment_method=clean_preserving_quotes(payment_method),
         status=parse_status(status_raw),
         trade_no=clean(trade_no),
         source_file=source_file,
