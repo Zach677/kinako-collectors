@@ -721,4 +721,107 @@ struct PopupAndParsersTests {
         }
         #expect((await tPersistent.taps).isEmpty)
     }
+
+    @Test("Alipay detail parser classifies QR receipts, marketplace payouts, and bank withdrawals accurately")
+    func alipayDetailDirectionAndPaymentMethods() throws {
+        let screen = ScreenSize(width: 440, height: 956)
+        func parseNodes(_ body: String, listHint: String? = nil) -> CapturedEvent? {
+            let src = "Application, {{0, 0}, {440, 956}}\n" + body
+            let nodes = ScreenGeometry.parseSourceNodes(src, includeUnlabeled: false)
+            return BillParsers.parseAlipayDetailEvent(
+                topNodes: nodes,
+                nodes: nodes,
+                ocrItems: [],
+                screen: screen,
+                sourceFile: "events/test.jsonl",
+                listAmountHint: listHint
+            )
+        }
+
+        // 1. QR code receipt without "收入" prefix on amount still resolves as "in" + captures 收款到.
+        let qrEv = parseNodes("""
+        StaticText, label: '账单详情', {{10, 90}, {100, 30}}
+        StaticText, label: 'Atlas Peer', {{100, 160}, {120, 30}}
+        StaticText, label: '49.90元', {{110, 200}, {100, 30}}
+        StaticText, label: '商品说明', {{10, 260}, {90, 30}}
+        StaticText, label: '收钱码收款', {{150, 260}, {160, 30}}
+        StaticText, label: '收款到', {{10, 300}, {90, 30}}
+        StaticText, label: '账户余额', {{150, 300}, {120, 30}}
+        StaticText, label: '创建时间', {{10, 340}, {90, 30}}
+        StaticText, label: '2026-12-31 19:10:05', {{150, 340}, {210, 30}}
+        StaticText, label: '订单号', {{10, 380}, {90, 30}}
+        StaticText, label: '2026123122001439011678000001', {{150, 380}, {240, 30}}
+        """)
+        #expect(qrEv?.direction == "in")
+        #expect(qrEv?.paymentMethod == "账户余额")
+
+        // 2. Second-hand sale payout with unsigned detail amount uses matching "+240.00" list hint + captures 入账账户.
+        let payoutEv = parseNodes("""
+        StaticText, label: '账单详情', {{10, 90}, {100, 30}}
+        StaticText, label: 'Buyer A', {{100, 160}, {120, 30}}
+        StaticText, label: '240.00元', {{110, 200}, {100, 30}}
+        StaticText, label: '商品说明', {{10, 260}, {90, 30}}
+        StaticText, label: 'Mechanical Keyboard', {{150, 260}, {180, 30}}
+        StaticText, label: '入账账户', {{10, 300}, {90, 30}}
+        StaticText, label: '账户余额', {{150, 300}, {120, 30}}
+        StaticText, label: '创建时间', {{10, 340}, {90, 30}}
+        StaticText, label: '2026-12-31 18:10:05', {{150, 340}, {210, 30}}
+        StaticText, label: '订单号', {{10, 380}, {90, 30}}
+        StaticText, label: '2026123122001439011678000002', {{150, 380}, {240, 30}}
+        """, listHint: "+240.00")
+        #expect(payoutEv?.direction == "in")
+        #expect(payoutEv?.paymentMethod == "账户余额")
+
+        // 3. Bank withdrawal stays "neutral" (even if list hint had +) and captures 到账银行.
+        let withdrawEv = parseNodes("""
+        StaticText, label: '账单详情', {{10, 90}, {100, 30}}
+        StaticText, label: 'Example Bank', {{100, 160}, {120, 30}}
+        StaticText, label: '640.46元', {{110, 200}, {100, 30}}
+        StaticText, label: '到账银行', {{10, 300}, {90, 30}}
+        StaticText, label: 'Example Bank(1111)', {{150, 300}, {180, 30}}
+        StaticText, label: '创建时间', {{10, 340}, {90, 30}}
+        StaticText, label: '2026-12-29 23:52:29', {{150, 340}, {210, 30}}
+        StaticText, label: '订单号', {{10, 380}, {90, 30}}
+        StaticText, label: '2026122922001439011678000003', {{150, 380}, {240, 30}}
+        """, listHint: "+640.46")
+        #expect(withdrawEv?.direction == "neutral")
+        #expect(withdrawEv?.paymentMethod == "Example Bank(1111)")
+
+        // 4. S3 regression: silent detail (no sign, no incoming/refund/transfer cues) exercises listAmountHint directly:
+        //    matching "+240.00" -> "in", matching "-240.00" -> "out", mismatched "+999.00" -> stays "neutral".
+        let silentBody = """
+        StaticText, label: '账单详情', {{10, 90}, {100, 30}}
+        StaticText, label: 'Buyer B', {{100, 160}, {120, 30}}
+        StaticText, label: '240.00元', {{110, 200}, {100, 30}}
+        StaticText, label: '商品说明', {{10, 260}, {90, 30}}
+        StaticText, label: 'Desk Lamp', {{150, 260}, {140, 30}}
+        StaticText, label: '创建时间', {{10, 340}, {90, 30}}
+        StaticText, label: '2026-12-31 18:10:05', {{150, 340}, {210, 30}}
+        StaticText, label: '订单号', {{10, 380}, {90, 30}}
+        StaticText, label: '2026123122001439011678000005', {{150, 380}, {240, 30}}
+        """
+        #expect(parseNodes(silentBody, listHint: "+240.00")?.direction == "in")
+        #expect(parseNodes(silentBody, listHint: "-240.00")?.direction == "out")
+        #expect(parseNodes(silentBody, listHint: "+999.00")?.direction == "neutral")
+        #expect(parseNodes(silentBody, listHint: nil)?.direction == "neutral")
+
+        // 5. Explicit outflow detail is NEVER flipped by an opposite-sign list hint, and rowMatchesAlipayDetail rejects the mismatch.
+        let conflictEv = try #require(parseNodes("""
+        StaticText, label: '账单详情', {{10, 90}, {100, 30}}
+        StaticText, label: 'Corner Cafe', {{100, 160}, {120, 30}}
+        StaticText, label: '支出18.00元', {{110, 200}, {100, 30}}
+        StaticText, label: '创建时间', {{10, 340}, {90, 30}}
+        StaticText, label: '2026-12-31 12:00:00', {{150, 340}, {210, 30}}
+        StaticText, label: '订单号', {{10, 380}, {90, 30}}
+        StaticText, label: '2026123122001439011678000004', {{150, 380}, {240, 30}}
+        """, listHint: "+18.00"))
+        #expect(conflictEv.direction == "out")
+        let inflowRow = AlipayListRow(
+            timeItem: OCRItem(label: "今天 12:00", centerX: 100, centerY: 300),
+            day: CalendarDay(year: 2026, month: 12, day: 31),
+            clock: "12:00",
+            listAmount: "+18.00"
+        )
+        #expect(BillParsers.rowMatchesAlipayDetail(row: inflowRow, event: conflictEv) == false)
+    }
 }

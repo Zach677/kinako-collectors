@@ -107,7 +107,12 @@ extension ICtrlPhoneCollector {
                 }
 
                 _ = try await transport.tap(x: pending.timeItem.centerX, y: pending.timeItem.centerY)
-                let detailEvent = try await readAlipayDetail(screen: activeScreen, dismisser: dismisser, sourceFile: sourceFile)
+                let detailEvent = try await readAlipayDetail(
+                    screen: activeScreen,
+                    dismisser: dismisser,
+                    sourceFile: sourceFile,
+                    listAmountHint: pending.listAmount
+                )
 
                 // Prefer mid-screen left-edge swipe back (y = 52%) to avoid top notification banners;
                 // fall back to banner-guarded top-left 返回 only if 账单详情 is still visible.
@@ -299,7 +304,8 @@ extension ICtrlPhoneCollector {
     private func readAlipayDetail(
         screen: ScreenSize,
         dismisser: PopupDismisser,
-        sourceFile: String
+        sourceFile: String,
+        listAmountHint: String? = nil
     ) async throws -> CapturedEvent? {
         do {
             let (topNodes, detailScreen, _) = try await waitFor(
@@ -343,7 +349,14 @@ extension ICtrlPhoneCollector {
                     }
                 }
             }
-            return BillParsers.parseAlipayDetailEvent(topNodes: topNodes, nodes: nodes, ocrItems: ocrItems, screen: detailScreen, sourceFile: sourceFile)
+            return BillParsers.parseAlipayDetailEvent(
+                topNodes: topNodes,
+                nodes: nodes,
+                ocrItems: ocrItems,
+                screen: detailScreen,
+                sourceFile: sourceFile,
+                listAmountHint: listAmountHint
+            )
         } catch let err as ICtrlTransportError where Self.isHardStop(err) {
             throw err
         } catch {

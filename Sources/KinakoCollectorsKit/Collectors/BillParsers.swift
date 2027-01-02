@@ -124,7 +124,7 @@ public enum BillParsers {
         pattern: #"([+-]?[\d,]+\.\d\d)\s*$"#
     )
     private static let alipayDetailAmountRegex = try! NSRegularExpression(
-        pattern: #"^(支出|收入|)([\d,]+(?:\.\d+)?)元$"#
+        pattern: #"^(支出|收入|[+-]|)([\d,]+(?:\.\d+)?)元$"#
     )
     private static let plainDecimalRegex = try! NSRegularExpression(
         pattern: #"^[\d,]+\.\d\d$"#
@@ -411,7 +411,8 @@ public enum BillParsers {
         nodes: [AccessibilityNode],
         ocrItems: [OCRItem],
         screen: ScreenSize,
-        sourceFile: String
+        sourceFile: String,
+        listAmountHint: String? = nil
     ) -> CapturedEvent? {
         var fields = ScreenGeometry.pairDetailFields(in: topNodes, screen: screen)
         for (k, v) in ScreenGeometry.pairDetailFields(in: nodes, screen: screen) {
@@ -445,7 +446,15 @@ public enum BillParsers {
         }
         var tradeNo = fields["订单号"] ?? ocrTradeNo(in: ocrItems, screen: screen)
         let isRefund = fields["退款方式"] != nil || fields["账单分类"] == "退款"
-        let direction = sign == "支出" ? "out" : (sign == "收入" ? "in" : (isRefund ? "in" : "neutral"))
+        let narration = fields["商品说明"] ?? fields["还款到"] ?? fields["转出说明"] ?? fields["交易说明"] ?? ""
+        let direction = resolveAlipayDirection(
+            detailSign: sign,
+            amount: amount,
+            title: title,
+            narration: narration,
+            fields: fields,
+            listAmountHint: listAmountHint
+        )
         if isRefund, !tradeNo.isEmpty, let merchantOrder = fields["商家订单号"] {
             let suffix = merchantOrder.hasPrefix("T200P") ? String(merchantOrder.dropFirst(5)) : merchantOrder
             let nsSuf = suffix as NSString
@@ -458,8 +467,7 @@ public enum BillParsers {
         else {
             return nil
         }
-        let narration = fields["商品说明"] ?? fields["还款到"] ?? fields["转出说明"] ?? fields["交易说明"] ?? ""
-        let paymentMethod = fields["付款方式"] ?? fields["退款方式"] ?? fields["收款方式"] ?? fields["转出方式"] ?? fields["提现银行"] ?? ""
+        let paymentMethod = resolveAlipayPaymentMethod(fields: fields)
         return CapturedEvent(
             channel: "alipay",
             kind: "txn",
